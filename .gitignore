@@ -53,3 +53,7 @@ _deps/
 .vs/
 .vscode/
 CppProperties.json
+
+# ---- Docker streaming server ----
+server-data/
+.env

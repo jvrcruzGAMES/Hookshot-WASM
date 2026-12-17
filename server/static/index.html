@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Hookshot Server — Ocarina of Time Streaming</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app">
+    <main id="stage">
+      <video id="stream-video" autoplay playsinline></video>
+
+      <div id="hud-bar" class="hud-bar">
+        <div class="hud-group">
+          <span class="brand">HOOKSHOT</span>
+          <button id="btn-stream" class="btn btn-primary">Connect Stream</button>
+          <button id="btn-pointer-lock" class="btn" title="Toggle Pointer Lock mouse camera">Mouse: Menu</button>
+          <button id="btn-menu-f1" class="btn" title="Send F1 to toggle Hookshot In-Game Menu">F1 Menu</button>
+        </div>
+
+        <div class="hud-group hud-stats">
+          <span id="pill-game" class="pill pill-muted">Game: Stopped</span>
+          <span id="pill-map" class="pill pill-muted">Map: —</span>
+          <span id="pill-fps" class="pill pill-muted">FPS: —</span>
+          <span id="pill-rtt" class="pill pill-muted">RTT: —</span>
+          <span id="pill-pad" class="pill pill-muted">Pad: None</span>
+        </div>
+
+        <div class="hud-group">
+          <button id="btn-mute" class="btn" title="Mute / Unmute audio">Audio On</button>
+          <input id="vol-slider" type="range" min="0" max="1" step="0.05" value="1" title="Stream Volume" />
+          <button id="btn-touch-pad" class="btn" title="Toggle on-screen touch controller">Touch Pad</button>
+          <button id="btn-fullscreen" class="btn">Fullscreen</button>
+          <button id="btn-drawer" class="btn btn-accent">Server Manager</button>
+        </div>
+      </div>
+
+      <div id="center-overlay" class="center-overlay">
+        <div class="overlay-card">
+          <h1>Hookshot Cloud Stream</h1>
+          <p id="overlay-subtitle">Connect to view and play Ocarina of Time directly from your Docker server.</p>
+          <div id="overlay-badges" class="overlay-badges"></div>
+          <div class="overlay-actions">
+            <button id="btn-overlay-connect" class="btn btn-primary btn-lg">Connect &amp; Play</button>
+            <button id="btn-overlay-manage" class="btn btn-lg">Open Server Manager</button>
+          </div>
+          <p class="overlay-hint">
+            Tip: Use <strong>Mouse: Camera Lock</strong> for mouse-look gameplay (press <code>Esc</code> to release), or keep <strong>Mouse: Menu</strong> to click inside Hookshot's <code>F1</code> menu.
+          </p>
+        </div>
+      </div>
+
+      <div id="touch-overlay" class="touch-overlay hidden" aria-hidden="true">
+        <div class="touch-left">
+          <div id="touch-stick-zone" class="touch-stick-zone">
+            <div id="touch-stick-knob" class="touch-stick-knob"></div>
+          </div>
+          <div class="touch-dpad">
+            <button data-btn="12" class="tbtn t-up">▲</button>
+            <button data-btn="14" class="tbtn t-left">◀</button>
+            <button data-btn="15" class="tbtn t-right">▶</button>
+            <button data-btn="13" class="tbtn t-down">▼</button>
+          </div>
+        </div>
+        <div class="touch-center">
+          <button data-btn="4" class="tbtn t-shoulder">L</button>
+          <button data-btn="6" class="tbtn t-shoulder">ZL</button>
+          <button data-btn="8" class="tbtn t-sys">-</button>
+          <button data-btn="9" class="tbtn t-sys">+</button>
+          <button data-btn="7" class="tbtn t-shoulder">ZR</button>
+          <button data-btn="5" class="tbtn t-shoulder">R</button>
+        </div>
+        <div class="touch-right">
+          <div class="touch-face">
+            <button data-btn="3" class="tbtn f-x">X</button>
+            <button data-btn="2" class="tbtn f-y">Y</button>
+            <button data-btn="1" class="tbtn f-a">A</button>
+            <button data-btn="0" class="tbtn f-b">B</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <aside id="drawer" class="drawer hidden">
+      <div class="drawer-header">
+        <h2>Server &amp; Build Manager</h2>
+        <button id="btn-drawer-close" class="btn">Close</button>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="status">Status &amp; Game</button>
+        <button class="tab" data-tab="build">Build</button>
+        <button class="tab" data-tab="logs">Logs</button>
+        <button class="tab" data-tab="saves">Saves</button>
+        <button class="tab" data-tab="controls">Controls</button>
+      </nav>
+
+      <div class="drawer-body">
+        <section id="tab-status" class="tab-panel active">
+          <div class="card">
+            <h3>Game Control</h3>
+            <div class="btn-row">
+              <button id="btn-game-start" class="btn btn-primary">Start Game</button>
+              <button id="btn-game-stop" class="btn btn-danger">Stop Game</button>
+              <button id="btn-game-restart" class="btn">Restart</button>
+            </div>
+            <dl id="game-info-list" class="kv-list"></dl>
+          </div>
+
+          <div class="card">
+            <h3>Server &amp; GPU Readiness</h3>
+            <dl id="system-info-list" class="kv-list"></dl>
+          </div>
+        </section>
+
+        <section id="tab-build" class="tab-panel">
+          <div class="card">
+            <h3>Mounted Dump</h3>
+            <dl id="dump-info-list" class="kv-list"></dl>
+            <div class="btn-row">
+              <button id="btn-check-dump" class="btn">Verify Dump</button>
+            </div>
+            <p id="dump-check-msg" class="muted-note"></p>
+          </div>
+
+          <div class="card">
+            <h3>Compile Native Game</h3>
+            <div class="form-grid">
+              <label>
+                Language
+                <select id="build-lang">
+                  <option value="en-US">English (US)</option>
+                  <option value="en-GB">English (UK)</option>
+                  <option value="fr">French (France)</option>
+                  <option value="fr-CA">French (Canada)</option>
+                  <option value="de">German</option>
+                  <option value="it">Italian</option>
+                  <option value="es">Spanish (Spain)</option>
+                  <option value="es-419">Spanish (Latin America)</option>
+                  <option value="pt-BR">Portuguese (Brazil)</option>
+                  <option value="nl">Dutch</option>
+                  <option value="pl">Polish</option>
+                  <option value="ru">Russian</option>
+                  <option value="ja">Japanese</option>
+                  <option value="ko">Korean</option>
+                  <option value="zh-Hans">Chinese (Simplified)</option>
+                  <option value="zh-Hant">Chinese (Traditional)</option>
+                </select>
+              </label>
+              <label>
+                Compiler Jobs (optional)
+                <input id="build-jobs" type="number" min="1" max="64" placeholder="Auto" />
+              </label>
+            </div>
+            <div class="btn-row">
+              <button id="btn-build-start" class="btn btn-primary">Build Game</button>
+              <button id="btn-build-cancel" class="btn btn-danger">Cancel Build</button>
+            </div>
+            <div class="progress-wrap">
+              <div id="build-progress-bar" class="progress-bar" style="width: 0%"></div>
+            </div>
+            <p id="build-status-text" class="muted-note">Idle</p>
+          </div>
+        </section>
+
+        <section id="tab-logs" class="tab-panel">
+          <div class="card logs-card">
+            <div class="logs-head">
+              <h3>Live Server &amp; Game Logs</h3>
+              <button id="btn-refresh-logs" class="btn">Refresh</button>
+            </div>
+            <pre id="logs-pre" class="logs-pre"></pre>
+          </div>
+        </section>
+
+        <section id="tab-saves" class="tab-panel">
+          <div class="card">
+            <h3>Save Backup &amp; Restore</h3>
+            <p class="muted-note">Saves persist in your mounted <code>/data/saves</code> volume. Download or restore a ZIP archive anytime.</p>
+            <div class="btn-row">
+              <button id="btn-saves-refresh" class="btn">Refresh List</button>
+              <a id="btn-saves-download" class="btn btn-primary" href="/api/saves/download">Download ZIP Backup</a>
+            </div>
+            <div class="upload-row">
+              <input id="saves-upload-input" type="file" accept=".zip" />
+              <button id="btn-saves-upload" class="btn">Upload &amp; Restore ZIP</button>
+            </div>
+            <p id="saves-msg" class="muted-note"></p>
+            <pre id="saves-list-pre" class="logs-pre small-pre"></pre>
+          </div>
+        </section>
+
+        <section id="tab-controls" class="tab-panel">
+          <div class="card">
+            <h3>Default Controls</h3>
+            <table class="ctrl-table">
+              <thead><tr><th>Input</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><code>W A S D</code></td><td>Move (Left Stick)</td></tr>
+                <tr><td><code>Mouse (Camera Lock)</code> / <code>I J K L</code> / <code>Arrows</code></td><td>Camera (Right Stick)</td></tr>
+                <tr><td><code>E</code> / <code>Left Shift</code></td><td>A (Action) / B (Cancel, Roll)</td></tr>
+                <tr><td><code>Space</code> / <code>Left Click</code></td><td>X (Jump) / Y (Sword)</td></tr>
+                <tr><td><code>Right Click</code> / <code>Z</code> / <code>X</code> / <code>F</code></td><td>ZL (Target/Shield) / ZR (Item/Bow)</td></tr>
+                <tr><td><code>Q</code> / <code>R</code></td><td>L / R</td></tr>
+                <tr><td><code>Tab</code> / <code>Enter</code> / <code>M</code></td><td>+ (Start) / - (Map)</td></tr>
+                <tr><td><code>1 2 3 4</code></td><td>D-Pad Left / Up / Right / Down</td></tr>
+                <tr><td><code>F1</code> / <code>Insert</code></td><td>Hookshot In-Game Settings Menu</td></tr>
+                <tr><td><code>Gamepad</code></td><td>Plug in any USB/Bluetooth controller — browser Gamepad API streams automatically</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <div id="auth-modal" class="auth-modal hidden">
+    <div class="overlay-card">
+      <h2>Authentication Required</h2>
+      <p>Enter the server's <code>HOOKSHOT_AUTH_TOKEN</code> to connect.</p>
+      <input id="auth-token-input" type="password" placeholder="Auth token" />
+      <div class="overlay-actions">
+        <button id="btn-auth-submit" class="btn btn-primary">Unlock</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
