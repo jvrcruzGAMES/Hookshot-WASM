@@ -56,4 +56,5 @@ CppProperties.json
 
 # ---- Docker streaming server ----
 server-data/
+wasm-data/
 .env

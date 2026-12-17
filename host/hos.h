@@ -62,7 +62,11 @@ void hos_hle_counted(HleCount *h, void (*fn)(Ctx *c), Ctx *c);
 
 #define HOS_SYSTEM_BASE 0x01000000ULL
 #define HOS_SYSTEM_END 0x07000000ULL
+#ifdef A64_MEM_ZERO
+#define HOS_HEAP_BASE 0x88000000ULL
+#else
 #define HOS_HEAP_BASE 0x1000000000ULL
+#endif
 #define HOS_GUEST_SPACE (1ULL << 39)
 extern const uint64_t hos_image_base, hos_image_end;
 int hos_mem_region(uint64_t addr, uint64_t size);   /* (hos_mem.c) 0 if not wholly in mapped guest memory */   /* (gen/hos_image.c) */

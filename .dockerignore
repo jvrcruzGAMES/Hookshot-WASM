@@ -9,6 +9,7 @@ build/
 build-linux/
 bench-runs/
 server-data/
+wasm-data/
 ngx-sdk/
 test-results/
 _deps/

@@ -66,6 +66,8 @@ const char *hos_version(void) { return HOOKSHOT_VERSION; }   /* (discord_rpc.c's
 extern char __global_base;
 uint64_t hos_space_end;
 #define GUEST_SPACE (hos_space_end)
+void web_fs_init(const char *manifest, const char *romfs);
+int web_fetch_all(const char *url, void *dst, size_t cap);
 #else
 #define GUEST_SPACE HOS_GUEST_SPACE
 #endif

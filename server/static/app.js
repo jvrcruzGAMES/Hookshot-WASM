@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const video = $("stream-video");
+  const canvas = $("canvas");
   const hudBar = $("hud-bar");
   const centerOverlay = $("center-overlay");
   const drawer = $("drawer");
@@ -10,19 +10,46 @@
 
   let authToken = localStorage.getItem("hookshot_auth_token") || "";
   let ws = null;
-  let pc = null;
-  let dc = null;
-  let statsTimer = null;
-  let hudHideTimer = null;
+  let wasmModule = null;
+  let wasmRunning = false;
+  let inputPtr = 0;
+  let audioCtx = null;
+  let audioGain = null;
+  let audioNode = null;
+  let audioMuted = false;
   let pointerLockMode = false;
-  let streaming = false;
+  let hudHideTimer = null;
   let lastStatus = null;
-  let lastGamepadSig = "";
 
   const touchState = {
     buttons: new Array(17).fill(0),
     axes: [0, 0, 0, 0],
   };
+
+  // W3C KeyboardEvent.code -> Windows VK_* (matches wasm/host/windows.h)
+  const CODE_TO_VK = {
+    Backspace: 0x08, Tab: 0x09, Enter: 0x0D, NumpadEnter: 0x0D,
+    ShiftLeft: 0xA0, ShiftRight: 0xA1, ControlLeft: 0xA2, ControlRight: 0xA3,
+    AltLeft: 0xA4, AltRight: 0xA5, Pause: 0x13, CapsLock: 0x14, Escape: 0x1B,
+    Space: 0x20, PageUp: 0x21, PageDown: 0x22, End: 0x23, Home: 0x24,
+    ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
+    Insert: 0x2D, Delete: 0x2E,
+    Digit0: 0x30, Digit1: 0x31, Digit2: 0x32, Digit3: 0x33, Digit4: 0x34,
+    Digit5: 0x35, Digit6: 0x36, Digit7: 0x37, Digit8: 0x38, Digit9: 0x39,
+    Semicolon: 0xBA, Equal: 0xBB, Comma: 0xBC, Minus: 0xBD, Period: 0xBE,
+    Slash: 0xBF, Backquote: 0xC0, BracketLeft: 0xDB, Backslash: 0xDC,
+    BracketRight: 0xDD, Quote: 0xDE,
+    Numpad0: 0x60, Numpad1: 0x61, Numpad2: 0x62, Numpad3: 0x63, Numpad4: 0x64,
+    Numpad5: 0x65, Numpad6: 0x66, Numpad7: 0x67, Numpad8: 0x68, Numpad9: 0x69,
+    NumpadMultiply: 0x6A, NumpadAdd: 0x6B, NumpadSubtract: 0x6D,
+    NumpadDecimal: 0x6E, NumpadDivide: 0x6F,
+  };
+  for (let c = 65; c <= 90; c++) {
+    CODE_TO_VK[`Key${String.fromCharCode(c)}`] = c;
+  }
+  for (let f = 1; f <= 12; f++) {
+    CODE_TO_VK[`F${f}`] = 0x6F + f;
+  }
 
   function apiHeaders(extra = {}) {
     const h = { ...extra };
@@ -51,33 +78,13 @@
   function connectWS() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     ws = new WebSocket(wsUrl());
-    ws.onopen = () => {
-      refreshLogs();
-    };
-    ws.onmessage = async (ev) => {
+    ws.onopen = () => refreshLogs();
+    ws.onmessage = (ev) => {
       let msg;
-      try {
-        msg = JSON.parse(ev.data);
-      } catch {
-        return;
-      }
-      if (msg.type === "status" && msg.status) {
-        updateStatusUI(msg.status);
-      } else if (msg.type === "build" && msg.build) {
-        updateBuildUI(msg.build);
-      } else if (msg.type === "log" && msg.line) {
-        appendLogLine(msg.line);
-      } else if (msg.type === "offer") {
-        await handleOffer(msg.sdp);
-      } else if (msg.type === "ice" && msg.candidate && pc) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-        } catch {
-          // ignore late/duplicate ICE candidate
-        }
-      } else if (msg.type === "error" && msg.message) {
-        appendLogLine(`[webrtc] ERROR: ${msg.message}`);
-      }
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "status" && msg.status) updateStatusUI(msg.status);
+      else if (msg.type === "build" && msg.build) updateBuildUI(msg.build);
+      else if (msg.type === "log" && msg.line) appendLogLine(msg.line);
     };
     ws.onclose = (ev) => {
       ws = null;
@@ -89,271 +96,192 @@
     };
   }
 
-  function sendWS(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
-    }
-  }
-
-  function sendInput(eventObj) {
-    const payload = JSON.stringify(eventObj);
-    if (dc && dc.readyState === "open") {
+  // ---- Browser Capabilities ----
+  async function probeBrowserCaps() {
+    const coi = Boolean(window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined");
+    const hasGpu = Boolean(navigator.gpu);
+    let gpuAdapterName = "Unavailable";
+    if (hasGpu) {
       try {
-        dc.send(payload);
-        return;
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter && adapter.info) {
+          gpuAdapterName = adapter.info.description || adapter.info.device || adapter.info.vendor || "WebGPU Adapter";
+        } else if (adapter) {
+          gpuAdapterName = "WebGPU Adapter Ready";
+        }
       } catch {
-        // fall through to WS
+        gpuAdapterName = "Adapter request failed";
       }
     }
-    sendWS({ type: "input", event: eventObj });
+    const simd = WebAssembly.validate(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, 0x03, 0x02, 0x01, 0x00, 0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0x0b]));
+    const mem64 = WebAssembly.validate(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x04, 0x01, 0x01]));
+
+    const gpuPill = $("pill-webgpu");
+    gpuPill.textContent = hasGpu ? `WebGPU: Ready` : "WebGPU: Missing";
+    gpuPill.className = `pill ${hasGpu ? "pill-ok" : "pill-bad"}`;
+
+    const coiPill = $("pill-coi");
+    coiPill.textContent = coi ? "COOP/COEP: Isolated" : "COOP/COEP: Off";
+    coiPill.className = `pill ${coi ? "pill-ok" : "pill-bad"}`;
+
+    renderKV($("browser-caps-list"), [
+      ["Cross-Origin Isolated", coi ? "Yes (SharedArrayBuffer OK)" : "No (requires COOP/COEP + HTTPS/localhost)"],
+      ["WebGPU", hasGpu ? gpuAdapterName : "Not supported in this browser"],
+      ["WASM SIMD", simd ? "Supported" : "Unavailable"],
+      ["WASM Memory64", mem64 ? "Supported" : "Unavailable (use wasm32 build)"],
+      ["AudioWorklet", typeof AudioWorkletNode !== "undefined" ? "Supported" : "Unavailable"],
+    ]);
   }
 
-  async function startStream() {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      connectWS();
-      await new Promise((r) => setTimeout(r, 400));
-    }
-    stopStream(false);
-
-    pc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
-
-    pc.ontrack = (ev) => {
-      if (ev.streams && ev.streams[0]) {
-        video.srcObject = ev.streams[0];
-        video.play().catch(() => {});
-      } else {
-        const ms = video.srcObject instanceof MediaStream ? video.srcObject : new MediaStream();
-        ms.addTrack(ev.track);
-        video.srcObject = ms;
-        video.play().catch(() => {});
-      }
-      centerOverlay.classList.add("hidden");
-    };
-
-    pc.ondatachannel = (ev) => {
-      dc = ev.channel;
-      dc.onclose = () => { dc = null; };
-    };
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        sendWS({
-          type: "ice",
-          candidate: {
-            candidate: ev.candidate.candidate,
-            sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
-          },
+  // ---- AudioWorklet Setup ----
+  async function startAudioWorklet(ringPtr) {
+    if (!wasmModule || !ringPtr || typeof AudioWorkletNode === "undefined") return;
+    try {
+      if (!audioCtx) {
+        audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+        await audioCtx.audioWorklet.addModule("/static/audio-worklet.js");
+        audioGain = audioCtx.createGain();
+        audioGain.gain.value = audioMuted ? 0 : Number($("vol-slider").value);
+        audioGain.connect(audioCtx.destination);
+        audioNode = new AudioWorkletNode(audioCtx, "hookshot-audio-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
         });
+        audioNode.connect(audioGain);
       }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (!pc) return;
-      if (pc.connectionState === "connected") {
-        streaming = true;
-        $("btn-stream").textContent = "Disconnect";
-        centerOverlay.classList.add("hidden");
-      } else if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
-        if (pc.connectionState === "failed") {
-          stopStream(true);
-        }
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      const mem = wasmModule.wasmMemory || (wasmModule.HEAPU8 && { buffer: wasmModule.HEAPU8.buffer });
+      if (mem) {
+        audioNode.port.postMessage({ type: "init", ringPtr, memory: mem });
       }
-    };
-
-    streaming = true;
-    $("btn-stream").textContent = "Connecting...";
-    sendWS({ type: "start_stream" });
-
-    statsTimer = setInterval(pollWebRTCStats, 1500);
-  }
-
-  async function handleOffer(sdp) {
-    if (!pc) return;
-    await pc.setRemoteDescription({ type: "offer", sdp });
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    sendWS({ type: "answer", sdp: answer.sdp });
-  }
-
-  function stopStream(showOverlay = true) {
-    if (statsTimer) {
-      clearInterval(statsTimer);
-      statsTimer = null;
-    }
-    sendInput({ type: "release_all" });
-    if (dc) {
-      try { dc.close(); } catch {}
-      dc = null;
-    }
-    if (pc) {
-      try { pc.close(); } catch {}
-      pc = null;
-    }
-    video.srcObject = null;
-    streaming = false;
-    $("btn-stream").textContent = "Connect Stream";
-    $("pill-rtt").textContent = "RTT: —";
-    sendWS({ type: "stop_stream" });
-    if (showOverlay) {
-      centerOverlay.classList.remove("hidden");
+    } catch (err) {
+      appendLogLine(`[audio] AudioWorklet init failed: ${err}`);
     }
   }
 
-  async function pollWebRTCStats() {
-    if (!pc) return;
+  // ---- Emscripten WASM Module Launcher ----
+  async function launchWasm() {
+    if (wasmRunning) return;
+    if (!lastStatus || !lastStatus.bundle || !lastStatus.bundle.ready) {
+      drawer.classList.remove("hidden");
+      alert("WASM bundle is not built yet. Open 'Build WASM' in the manager to compile from your dump.");
+      return;
+    }
+    if (!window.crossOriginIsolated) {
+      alert("SharedArrayBuffer requires Cross-Origin Isolation (COOP/COEP) over localhost or HTTPS.");
+      return;
+    }
+    if (!navigator.gpu) {
+      alert("This browser does not support WebGPU.");
+      return;
+    }
+
+    wasmRunning = true;
+    $("btn-launch-wasm").disabled = true;
+    $("btn-overlay-launch").disabled = true;
+    $("runtime-progress").textContent = "Loading Emscripten WebAssembly module...";
+
     try {
-      const stats = await pc.getStats();
-      let fps = null;
-      let rttMs = null;
-      stats.forEach((rep) => {
-        if (rep.type === "inbound-rtp" && rep.kind === "video" && rep.framesPerSecond != null) {
-          fps = Math.round(rep.framesPerSecond);
-        }
-        if (rep.type === "candidate-pair" && rep.state === "succeeded" && rep.currentRoundTripTime != null) {
-          rttMs = Math.round(rep.currentRoundTripTime * 1000);
-        }
+      await loadScript("/wasm/hookshot.js");
+      const createModule = window.createHookshotModule;
+      if (typeof createModule !== "function") {
+        throw new Error("createHookshotModule factory was not exported by /wasm/hookshot.js");
+      }
+
+      wasmModule = await createModule({
+        canvas,
+        arguments: ["/wasm/image.bin", "--romfs", "/romfs", "--user", "/user"],
+        locateFile: (path) => `/wasm/${path}`,
+        print: (txt) => appendLogLine(`[wasm] ${txt}`),
+        printErr: (txt) => appendLogLine(`[wasm:err] ${txt}`),
+        onHookshotAudioReady: (ringPtr) => startAudioWorklet(ringPtr),
+        onHookshotSaveSync: () => syncSavesToIDBFS(),
       });
-      if (fps !== null) $("pill-fps").textContent = `Stream FPS: ${fps}`;
-      if (rttMs !== null) $("pill-rtt").textContent = `RTT: ${rttMs} ms`;
-    } catch {
-      // ignore stats errors
+
+      // Mount persistent IDBFS for /user saves
+      if (wasmModule.FS && wasmModule.IDBFS) {
+        try { wasmModule.FS.mkdir("/user"); } catch {}
+        wasmModule.FS.mount(wasmModule.IDBFS, {}, "/user");
+        await new Promise((resolve) => wasmModule.FS.syncfs(true, () => resolve()));
+      }
+
+      if (typeof wasmModule._hookshot_web_input_ptr === "function") {
+        inputPtr = Number(wasmModule._hookshot_web_input_ptr());
+      }
+
+      syncCanvasSize();
+      centerOverlay.classList.add("hidden");
+      $("btn-launch-wasm").textContent = "Running in Browser";
+      $("runtime-progress").textContent = "Running";
+    } catch (err) {
+      wasmRunning = false;
+      $("btn-launch-wasm").disabled = false;
+      $("btn-overlay-launch").disabled = false;
+      $("runtime-progress").textContent = `Launch failed: ${err.message || err}`;
+      appendLogLine(`[wasm] Launch error: ${err.stack || err}`);
     }
   }
 
-  // ---- UI Rendering ----
-  function renderKV(el, pairs) {
-    el.innerHTML = pairs
-      .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v ?? "—"))}</dd>`)
-      .join("");
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error(`Failed to load ${src}`));
+      document.head.appendChild(s);
+    });
   }
 
-  function escapeHtml(s) {
-    return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  }
-
-  function updateStatusUI(st) {
-    lastStatus = st;
-    const bridge = st.bridge || {};
-    const gamePill = $("pill-game");
-    if (st.running) {
-      gamePill.textContent = `Game: ${bridge.state || "Running"}${bridge.fps ? ` (${bridge.fps.toFixed(0)} fps)` : ""}`;
-      gamePill.className = "pill pill-ok";
-    } else if (st.built) {
-      gamePill.textContent = "Game: Built (Stopped)";
-      gamePill.className = "pill";
-    } else {
-      gamePill.textContent = "Game: Not Built";
-      gamePill.className = "pill pill-muted";
-    }
-
-    $("pill-map").textContent = `Map: ${bridge.map || "—"}`;
-    if (bridge.fps && !streaming) {
-      $("pill-fps").textContent = `Game FPS: ${bridge.fps.toFixed(1)}`;
-    }
-
-    const sys = st.system || {};
-    const wrtc = st.webrtc || {};
-    renderKV($("game-info-list"), [
-      ["Built", st.built ? "Yes" : "No"],
-      ["Running", st.running ? `Yes (PID ${st.pid})` : "No"],
-      ["Bridge State", bridge.state || "—"],
-      ["Bridge FPS", bridge.fps != null ? bridge.fps.toFixed(1) : "—"],
-      ["Map", bridge.map || "—"],
-      ["Link Pos", bridge.game && bridge.game.pos ? bridge.game.pos.map((n) => n.toFixed(2)).join(", ") : "—"],
-      ["Rupees / Life", bridge.game ? `${bridge.game.rupees ?? "—"} / ${bridge.game.life ?? "—"}` : "—"],
-      ["Renderer", bridge.renderer || "—"],
-    ]);
-
-    renderKV($("system-info-list"), [
-      ["Vulkan", sys.vulkan_ok ? sys.vulkan_detail : `Unavailable (${sys.vulkan_detail || ""})`],
-      ["WebRTC Stream", wrtc.available ? `Ready (${wrtc.encoder})` : `Unavailable (${wrtc.error || ""})`],
-      ["X11 Input", wrtc.x11_available === false ? "Unavailable" : "XTest Ready"],
-      ["Gamepad Backend", wrtc.gamepad_backend || "—"],
-      ["/dev/udmabuf", sys.udmabuf ? "Available" : "Absent (host-pointer fallback)"],
-      ["/dev/uinput", sys.uinput ? "Available" : "Control bridge fallback"],
-      ["CPU / RAM", `${sys.cpu_count || "?"} cores / ${sys.ram_gb || "?"} GB`],
-      ["Free Disk", `${sys.disk_free_gb ?? "?"} GB`],
-    ]);
-
-    const dump = st.dump;
-    renderKV($("dump-info-list"), [
-      ["Detected", dump ? `${dump.kind.toUpperCase()}: ${dump.label}` : "None found in /data/dump"],
-      ["Path", dump ? dump.path : "/data/dump"],
-    ]);
-
-    if (st.build) updateBuildUI(st.build);
-
-    const badges = [
-      st.built ? "Game Built" : "Needs Build",
-      st.running ? "Game Running" : "Game Stopped",
-      sys.vulkan_ok ? `Vulkan: ${sys.vulkan_devices[0] || "OK"}` : "No Vulkan GPU",
-      wrtc.available ? `Encoder: ${wrtc.encoder}` : "Stream Unavailable",
-    ];
-    $("overlay-badges").innerHTML = badges.map((b) => `<span class="pill">${escapeHtml(b)}</span>`).join("");
-
-    $("btn-game-start").disabled = st.running || !st.built || (st.build && st.build.status === "running");
-    $("btn-game-stop").disabled = !st.running;
-    $("btn-game-restart").disabled = !st.built || (st.build && st.build.status === "running");
-    $("btn-build-start").disabled = st.running || !dump || (st.build && st.build.status === "running");
-    $("btn-build-cancel").disabled = !(st.build && st.build.status === "running");
-  }
-
-  function updateBuildUI(build) {
-    const pct = Math.round((build.progress || 0) * 100);
-    $("build-progress-bar").style.width = `${pct}%`;
-    let txt = `${build.status.toUpperCase()}`;
-    if (build.stage_text) txt += ` — ${build.stage_text}`;
-    if (build.status === "running") {
-      txt += ` (${pct}%)`;
-      if (build.eta_seconds != null) txt += ` | ETA ~${Math.round(build.eta_seconds)}s`;
-      if (build.last_file) txt += ` | ${build.last_file}`;
-    } else if (build.error) {
-      txt += ` — ${build.error}`;
-    }
-    $("build-status-text").textContent = txt;
-  }
-
-  function appendLogLine(line) {
-    const pre = $("logs-pre");
-    pre.textContent += line + "\n";
-    if (pre.textContent.length > 160000) {
-      pre.textContent = pre.textContent.slice(-120000);
-    }
-    pre.scrollTop = pre.scrollHeight;
-  }
-
-  async function refreshLogs() {
-    try {
-      const res = await apiFetch("/api/logs?limit=250");
-      const data = await res.json();
-      const pre = $("logs-pre");
-      pre.textContent = (data.lines || []).join("\n") + (data.lines && data.lines.length ? "\n" : "");
-      pre.scrollTop = pre.scrollHeight;
-    } catch {
-      // ignore
+  function syncSavesToIDBFS() {
+    if (wasmModule && wasmModule.FS && wasmModule.IDBFS) {
+      wasmModule.FS.syncfs(false, () => {});
     }
   }
 
-  async function refreshSaves() {
-    try {
-      const res = await apiFetch("/api/saves");
-      const data = await res.json();
-      $("saves-list-pre").textContent = JSON.stringify(data.saves || data.files || [], null, 2);
-    } catch (e) {
-      $("saves-msg").textContent = String(e);
+  function syncCanvasSize() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(320, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(240, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      if (wasmModule && typeof wasmModule._hookshot_web_resize === "function") {
+        wasmModule._hookshot_web_resize(w, h);
+      }
+    }
+  }
+  window.addEventListener("resize", syncCanvasSize);
+
+  // ---- Direct Shared-Memory Input Injection ----
+  function setKeyVK(vk, down) {
+    if (!wasmModule || !inputPtr || vk <= 0 || vk >= 256) return;
+    wasmModule.HEAPU8[inputPtr + vk] = down ? 1 : 0;
+    if (vk === 0xA0 || vk === 0xA1) {
+      wasmModule.HEAPU8[inputPtr + 0x10] = (wasmModule.HEAPU8[inputPtr + 0xA0] || wasmModule.HEAPU8[inputPtr + 0xA1]) ? 1 : 0;
+    } else if (vk === 0xA2 || vk === 0xA3) {
+      wasmModule.HEAPU8[inputPtr + 0x11] = (wasmModule.HEAPU8[inputPtr + 0xA2] || wasmModule.HEAPU8[inputPtr + 0xA3]) ? 1 : 0;
+    } else if (vk === 0xA4 || vk === 0xA5) {
+      wasmModule.HEAPU8[inputPtr + 0x12] = (wasmModule.HEAPU8[inputPtr + 0xA4] || wasmModule.HEAPU8[inputPtr + 0xA5]) ? 1 : 0;
     }
   }
 
-  // ---- Input Handling (Keyboard, Mouse, Pointer Lock, Gamepad, Touch) ----
+  function clearAllInputs() {
+    if (!wasmModule || !inputPtr) return;
+    wasmModule.HEAPU8.fill(0, inputPtr, inputPtr + 256);
+    const i32 = inputPtr >> 2;
+    wasmModule.HEAP32[i32 + 64] = 0; // mouse_dx
+    wasmModule.HEAP32[i32 + 65] = 0; // mouse_dy
+    wasmModule.HEAP32[i32 + 70] = 0; // ptr_held
+  }
+
   function isTypingInUI() {
     const el = document.activeElement;
     return el && ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName);
   }
 
   function shouldCaptureInput() {
-    return streaming && drawer.classList.contains("hidden") && authModal.classList.contains("hidden") && !isTypingInUI();
+    return wasmRunning && drawer.classList.contains("hidden") && authModal.classList.contains("hidden") && !isTypingInUI();
   }
 
   window.addEventListener("keydown", (e) => {
@@ -361,120 +289,126 @@
     if (["Tab", "Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "F1", "F11", "F12"].includes(e.code)) {
       e.preventDefault();
     }
-    if (!e.repeat) {
-      sendInput({ type: "key", code: e.code, down: true });
-    }
+    const vk = CODE_TO_VK[e.code];
+    if (vk) setKeyVK(vk, true);
   });
 
   window.addEventListener("keyup", (e) => {
-    if (!streaming || isTypingInUI()) return;
-    sendInput({ type: "key", code: e.code, down: false });
+    if (!wasmRunning || isTypingInUI()) return;
+    const vk = CODE_TO_VK[e.code];
+    if (vk) setKeyVK(vk, false);
   });
 
-  window.addEventListener("blur", () => {
-    if (streaming) sendInput({ type: "release_all" });
+  window.addEventListener("blur", clearAllInputs);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) clearAllInputs(); });
+
+  canvas.addEventListener("click", () => {
+    if (!shouldCaptureInput()) return;
+    if (pointerLockMode && document.pointerLockElement !== canvas) {
+      canvas.requestPointerLock?.();
+    }
   });
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && streaming) sendInput({ type: "release_all" });
+  canvas.addEventListener("mousemove", (e) => {
+    resetHudIdle();
+    if (!shouldCaptureInput() || !wasmModule || !inputPtr) return;
+    const i32 = inputPtr >> 2;
+    if (document.pointerLockElement === canvas) {
+      Atomics.add(wasmModule.HEAP32, i32 + 64, e.movementX || 0);
+      Atomics.add(wasmModule.HEAP32, i32 + 65, e.movementY || 0);
+      wasmModule.HEAP32[i32 + 66] = 1;
+    } else if (!pointerLockMode) {
+      const rect = canvas.getBoundingClientRect();
+      const px = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width);
+      const py = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height);
+      wasmModule.HEAP32[i32 + 66] = 0;
+      wasmModule.HEAP32[i32 + 67] = px;
+      wasmModule.HEAP32[i32 + 68] = py;
+      wasmModule.HEAP32[i32 + 69] = canvas.width;
+      wasmModule.HEAP32[i32 + 70] = canvas.height;
+      wasmModule.HEAP32[i32 + 73] = 1; // ptr_valid
+    }
   });
 
-  function normalizedVideoCoords(e) {
-    const rect = video.getBoundingClientRect();
-    const vw = video.videoWidth || rect.width;
-    const vh = video.videoHeight || rect.height;
-    const scale = Math.min(rect.width / vw, rect.height / vh);
-    const drawnW = vw * scale;
-    const drawnH = vh * scale;
-    const offX = rect.left + (rect.width - drawnW) / 2;
-    const offY = rect.top + (rect.height - drawnH) / 2;
-    const nx = Math.max(0, Math.min(1, (e.clientX - offX) / drawnW));
-    const ny = Math.max(0, Math.min(1, (e.clientY - offY) / drawnH));
-    return [nx, ny];
+  function updateMouseButton(button, down) {
+    if (!wasmModule || !inputPtr) return;
+    const bit = button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 0;
+    if (!bit) return;
+    const i32 = inputPtr >> 2;
+    if (down) {
+      wasmModule.HEAPU32[i32 + 71] |= bit;
+      Atomics.or(wasmModule.HEAP32, i32 + 72, bit);
+    } else {
+      wasmModule.HEAPU32[i32 + 71] &= ~bit;
+    }
   }
 
-  video.addEventListener("click", () => {
-    if (!shouldCaptureInput()) return;
-    if (pointerLockMode && document.pointerLockElement !== video) {
-      video.requestPointerLock?.();
-    }
-  });
-
-  video.addEventListener("mousemove", (e) => {
-    resetHudIdle();
-    if (!shouldCaptureInput()) return;
-    if (document.pointerLockElement === video) {
-      sendInput({ type: "mouse_rel", dx: e.movementX || 0, dy: e.movementY || 0 });
-    } else if (!pointerLockMode) {
-      const [nx, ny] = normalizedVideoCoords(e);
-      sendInput({ type: "mouse_abs", x: nx, y: ny });
-    }
-  });
-
-  video.addEventListener("mousedown", (e) => {
-    if (!shouldCaptureInput()) return;
-    if (pointerLockMode && document.pointerLockElement !== video) return;
-    sendInput({ type: "mouse_btn", button: e.button, down: true });
-  });
-
-  video.addEventListener("mouseup", (e) => {
-    if (!streaming) return;
-    sendInput({ type: "mouse_btn", button: e.button, down: false });
-  });
-
-  video.addEventListener("contextmenu", (e) => {
-    if (streaming) e.preventDefault();
-  });
-
-  video.addEventListener("wheel", (e) => {
-    if (!shouldCaptureInput()) return;
+  canvas.addEventListener("mousedown", (e) => { if (shouldCaptureInput()) updateMouseButton(e.button, true); });
+  canvas.addEventListener("mouseup", (e) => { if (wasmRunning) updateMouseButton(e.button, false); });
+  canvas.addEventListener("contextmenu", (e) => { if (wasmRunning) e.preventDefault(); });
+  canvas.addEventListener("wheel", (e) => {
+    if (!shouldCaptureInput() || !wasmModule || !inputPtr) return;
     e.preventDefault();
-    sendInput({ type: "wheel", dy: e.deltaY });
+    const notch = e.deltaY < 0 ? 1 : -1;
+    Atomics.add(wasmModule.HEAP32, (inputPtr >> 2) + 74, notch);
   }, { passive: false });
 
   document.addEventListener("pointerlockchange", () => {
-    const locked = document.pointerLockElement === video;
+    const locked = document.pointerLockElement === canvas;
+    if (wasmModule && inputPtr) {
+      wasmModule.HEAP32[(inputPtr >> 2) + 66] = locked ? 1 : 0;
+    }
     $("btn-pointer-lock").classList.toggle("active", locked);
     $("btn-pointer-lock").textContent = locked ? "Mouse: Locked (Esc)" : (pointerLockMode ? "Mouse: Camera Lock" : "Mouse: Menu");
   });
 
-  // Gamepad polling loop
+  // Gamepad polling -> WebInputState
+  function writeGamepadToWasm(buttons, axes) {
+    if (!wasmModule || !inputPtr) return;
+    const i32 = inputPtr >> 2;
+    const bMap = [
+      [0, 0x1000], [1, 0x2000], [2, 0x4000], [3, 0x8000],
+      [4, 0x0100], [5, 0x0200], [8, 0x0020], [9, 0x0010],
+      [10, 0x0040], [11, 0x0080], [12, 0x0001], [13, 0x0002],
+      [14, 0x0004], [15, 0x0008],
+    ];
+    let mask = 0;
+    for (const [idx, bit] of bMap) {
+      if (buttons[idx]) mask |= bit;
+    }
+    wasmModule.HEAPU32[i32 + 75] = 1; // pad_connected
+    wasmModule.HEAPU32[i32 + 76] = mask;
+    wasmModule.HEAP32[i32 + 77] = Math.round(Math.max(0, Math.min(1, buttons[6] || 0)) * 255);
+    wasmModule.HEAP32[i32 + 78] = Math.round(Math.max(0, Math.min(1, buttons[7] || 0)) * 255);
+    wasmModule.HEAP32[i32 + 79] = Math.round(Math.max(-1, Math.min(1, axes[0] || 0)) * 32767);
+    wasmModule.HEAP32[i32 + 80] = Math.round(Math.max(-1, Math.min(1, -(axes[1] || 0))) * 32767);
+    wasmModule.HEAP32[i32 + 81] = Math.round(Math.max(-1, Math.min(1, axes[2] || 0)) * 32767);
+    wasmModule.HEAP32[i32 + 82] = Math.round(Math.max(-1, Math.min(1, -(axes[3] || 0))) * 32767);
+  }
+
   function pollGamepads() {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     const activePad = Array.from(pads || []).find((p) => p && p.connected);
     const touchOn = !$("touch-overlay").classList.contains("hidden");
-
     if (activePad) {
       $("pill-pad").textContent = `Pad: ${activePad.id.slice(0, 18)}`;
       $("pill-pad").className = "pill pill-ok";
-      if (streaming) {
-        const buttons = activePad.buttons.map((b, i) => (i === 6 || i === 7 ? b.value : (b.pressed ? 1 : 0)));
-        const axes = Array.from(activePad.axes || [0, 0, 0, 0]).slice(0, 4).map((a) => Math.round(a * 1000) / 1000);
-        const sig = JSON.stringify([buttons, axes]);
-        if (sig !== lastGamepadSig) {
-          lastGamepadSig = sig;
-          sendInput({ type: "gamepad", buttons, axes });
-        }
-      }
+      const btns = activePad.buttons.map((b, i) => (i === 6 || i === 7 ? b.value : (b.pressed ? 1 : 0)));
+      writeGamepadToWasm(btns, activePad.axes || [0, 0, 0, 0]);
     } else if (touchOn) {
       $("pill-pad").textContent = "Pad: Touch";
       $("pill-pad").className = "pill pill-ok";
-      if (streaming) {
-        const sig = JSON.stringify([touchState.buttons, touchState.axes]);
-        if (sig !== lastGamepadSig) {
-          lastGamepadSig = sig;
-          sendInput({ type: "gamepad", buttons: touchState.buttons, axes: touchState.axes });
-        }
-      }
+      writeGamepadToWasm(touchState.buttons, touchState.axes);
     } else {
       $("pill-pad").textContent = "Pad: None";
       $("pill-pad").className = "pill pill-muted";
+      if (wasmModule && inputPtr) wasmModule.HEAPU32[(inputPtr >> 2) + 75] = 0;
     }
     requestAnimationFrame(pollGamepads);
   }
   requestAnimationFrame(pollGamepads);
 
-  // Touch gamepad bindings
+  // Touch gamepad handlers
   document.querySelectorAll("#touch-overlay [data-btn]").forEach((btn) => {
     const idx = Number(btn.getAttribute("data-btn"));
     const setDown = (v) => { touchState.buttons[idx] = v; };
@@ -500,8 +434,8 @@
       dy = (dy / dist) * maxR;
     }
     stickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
-    touchState.axes[0] = Math.round((dx / maxR) * 1000) / 1000;
-    touchState.axes[1] = Math.round((dy / maxR) * 1000) / 1000;
+    touchState.axes[0] = dx / maxR;
+    touchState.axes[1] = dy / maxR;
   }
   stickZone.addEventListener("pointerdown", (e) => {
     e.preventDefault();
@@ -509,9 +443,7 @@
     stickZone.setPointerCapture(e.pointerId);
     updateTouchStick(e.clientX, e.clientY);
   });
-  stickZone.addEventListener("pointermove", (e) => {
-    if (e.pointerId === stickPointer) updateTouchStick(e.clientX, e.clientY);
-  });
+  stickZone.addEventListener("pointermove", (e) => { if (e.pointerId === stickPointer) updateTouchStick(e.clientX, e.clientY); });
   function resetTouchStick(e) {
     if (e.pointerId !== stickPointer) return;
     stickPointer = null;
@@ -522,65 +454,163 @@
   stickZone.addEventListener("pointerup", resetTouchStick);
   stickZone.addEventListener("pointercancel", resetTouchStick);
 
-  // HUD auto-hide
+  // ---- Status & UI Updates ----
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function renderKV(el, pairs) {
+    el.innerHTML = pairs.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v ?? "—")}</dd>`).join("");
+  }
+
+  function fmtBytes(n) {
+    if (n == null) return "Not built";
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1048576).toFixed(1)} MB`;
+  }
+
+  function updateStatusUI(st) {
+    lastStatus = st;
+    const bundle = st.bundle || {};
+    const files = bundle.files || {};
+    const pill = $("pill-bundle");
+    pill.textContent = bundle.ready ? "WASM: Ready" : "WASM: Not Built";
+    pill.className = `pill ${bundle.ready ? "pill-ok" : "pill-muted"}`;
+
+    renderKV($("bundle-info-list"), [
+      ["Status", bundle.ready ? "Ready to Launch" : "Needs Build"],
+      ["hookshot.js", fmtBytes(files["hookshot.js"])],
+      ["hookshot.wasm", fmtBytes(files["hookshot.wasm"])],
+      ["image.bin", fmtBytes(files["image.bin"])],
+      ["romfs_index.json", fmtBytes(files["romfs_index.json"])],
+      ["Emscripten", st.system ? st.system.emcc : "—"],
+      ["Free Disk", st.system ? `${st.system.disk_free_gb} GB` : "—"],
+    ]);
+
+    const dump = st.dump;
+    renderKV($("dump-info-list"), [
+      ["Detected", dump ? `${dump.kind.toUpperCase()}: ${dump.label}` : "None found in /data/dump"],
+      ["Path", dump ? dump.path : "/data/dump"],
+    ]);
+
+    if (st.build) updateBuildUI(st.build);
+
+    const badges = [
+      bundle.ready ? "WASM Bundle Ready" : "Needs Build",
+      dump ? `Dump: ${dump.label}` : "No Dump Mounted",
+      navigator.gpu ? "WebGPU OK" : "No WebGPU",
+      window.crossOriginIsolated ? "COOP/COEP OK" : "No COOP/COEP",
+    ];
+    $("overlay-badges").innerHTML = badges.map((b) => `<span class="pill">${escapeHtml(b)}</span>`).join("");
+
+    const building = st.build && st.build.status === "running";
+    $("btn-build-start").disabled = !dump || building;
+    $("btn-build-cancel").disabled = !building;
+  }
+
+  function updateBuildUI(build) {
+    const pct = Math.round((build.progress || 0) * 100);
+    $("build-progress-bar").style.width = `${pct}%`;
+    let txt = `${build.status.toUpperCase()}`;
+    if (build.stage_text) txt += ` — ${build.stage_text}`;
+    if (build.status === "running") {
+      txt += ` (${pct}%)`;
+      if (build.last_file) txt += ` | ${build.last_file}`;
+    } else if (build.error) {
+      txt += ` — ${build.error}`;
+    }
+    $("build-status-text").textContent = txt;
+  }
+
+  function appendLogLine(line) {
+    const pre = $("logs-pre");
+    pre.textContent += line + "\n";
+    if (pre.textContent.length > 160000) pre.textContent = pre.textContent.slice(-120000);
+    pre.scrollTop = pre.scrollHeight;
+  }
+
+  async function refreshLogs() {
+    try {
+      const res = await apiFetch("/api/logs?limit=250");
+      const data = await res.json();
+      const pre = $("logs-pre");
+      pre.textContent = (data.lines || []).join("\n") + (data.lines && data.lines.length ? "\n" : "");
+      pre.scrollTop = pre.scrollHeight;
+    } catch {}
+  }
+
+  // ---- Browser IDBFS Save Manager ----
+  async function listBrowserSaves() {
+    if (!wasmModule || !wasmModule.FS) {
+      $("saves-list-pre").textContent = "Launch the WASM runtime first (or saves are stored in IndexedDB '/user').";
+      return;
+    }
+    const out = [];
+    function walk(dir) {
+      for (const name of wasmModule.FS.readdir(dir)) {
+        if (name === "." || name === "..") continue;
+        const p = `${dir}/${name}`;
+        const st = wasmModule.FS.stat(p);
+        if (wasmModule.FS.isDir(st.mode)) walk(p);
+        else out.push({ path: p, size: st.size });
+      }
+    }
+    try { walk("/user"); } catch {}
+    $("saves-list-pre").textContent = JSON.stringify(out, null, 2);
+  }
+
+  // ---- HUD & Button Wiring ----
   function resetHudIdle() {
     hudBar.classList.remove("hud-idle");
     if (hudHideTimer) clearTimeout(hudHideTimer);
-    if (streaming && drawer.classList.contains("hidden")) {
-      hudHideTimer = setTimeout(() => {
-        hudBar.classList.add("hud-idle");
-      }, 3200);
+    if (wasmRunning && drawer.classList.contains("hidden")) {
+      hudHideTimer = setTimeout(() => hudBar.classList.add("hud-idle"), 3200);
     }
   }
   document.addEventListener("mousemove", resetHudIdle);
 
-  // ---- Button Wiring ----
-  $("btn-stream").onclick = () => (streaming ? stopStream(true) : startStream());
-  $("btn-overlay-connect").onclick = () => startStream();
+  $("btn-launch-wasm").onclick = launchWasm;
+  $("btn-overlay-launch").onclick = launchWasm;
   $("btn-overlay-manage").onclick = () => drawer.classList.remove("hidden");
   $("btn-drawer").onclick = () => drawer.classList.toggle("hidden");
   $("btn-drawer-close").onclick = () => drawer.classList.add("hidden");
 
   $("btn-pointer-lock").onclick = () => {
     pointerLockMode = !pointerLockMode;
-    if (!pointerLockMode && document.pointerLockElement === video) {
+    if (!pointerLockMode && document.pointerLockElement === canvas) {
       document.exitPointerLock?.();
-    } else if (pointerLockMode && streaming) {
-      video.requestPointerLock?.();
+    } else if (pointerLockMode && wasmRunning) {
+      canvas.requestPointerLock?.();
     }
     $("btn-pointer-lock").textContent = pointerLockMode ? "Mouse: Camera Lock" : "Mouse: Menu";
   };
 
   $("btn-menu-f1").onclick = () => {
-    sendInput({ type: "key", code: "F1", down: true });
-    setTimeout(() => sendInput({ type: "key", code: "F1", down: false }), 60);
+    setKeyVK(0x70, true);
+    setTimeout(() => setKeyVK(0x70, false), 60);
   };
 
   $("btn-mute").onclick = () => {
-    video.muted = !video.muted;
-    $("btn-mute").textContent = video.muted ? "Muted" : "Audio On";
+    audioMuted = !audioMuted;
+    $("btn-mute").textContent = audioMuted ? "Muted" : "Audio On";
+    if (audioGain) audioGain.gain.value = audioMuted ? 0 : Number($("vol-slider").value);
   };
   $("vol-slider").oninput = (e) => {
-    video.volume = Number(e.target.value);
-    if (video.volume > 0 && video.muted) {
-      video.muted = false;
+    const v = Number(e.target.value);
+    if (v > 0 && audioMuted) {
+      audioMuted = false;
       $("btn-mute").textContent = "Audio On";
     }
+    if (audioGain) audioGain.gain.value = audioMuted ? 0 : v;
   };
 
-  $("btn-touch-pad").onclick = () => {
-    $("touch-overlay").classList.toggle("hidden");
-  };
-
+  $("btn-touch-pad").onclick = () => $("touch-overlay").classList.toggle("hidden");
   $("btn-fullscreen").onclick = () => {
-    if (!document.fullscreenElement) {
-      $("stage").requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.();
-    }
+    if (!document.fullscreenElement) $("stage").requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.();
   };
 
-  // Tabs
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.onclick = () => {
       document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
@@ -588,22 +618,9 @@
       tab.classList.add("active");
       $(`tab-${tab.dataset.tab}`).classList.add("active");
       if (tab.dataset.tab === "logs") refreshLogs();
-      if (tab.dataset.tab === "saves") refreshSaves();
+      if (tab.dataset.tab === "saves") listBrowserSaves();
     };
   });
-
-  // REST Actions
-  $("btn-game-start").onclick = async () => {
-    const res = await apiFetch("/api/game/start", { method: "POST" });
-    const data = await res.json();
-    if (!data.started) alert(data.reason || "Failed to start game");
-  };
-  $("btn-game-stop").onclick = async () => {
-    await apiFetch("/api/game/stop", { method: "POST" });
-  };
-  $("btn-game-restart").onclick = async () => {
-    await apiFetch("/api/game/restart", { method: "POST" });
-  };
 
   $("btn-check-dump").onclick = async () => {
     $("dump-check-msg").textContent = "Checking dump...";
@@ -613,9 +630,11 @@
   };
 
   $("btn-build-start").onclick = async () => {
-    const lang = $("build-lang").value;
+    const payload = {
+      memory_mode: $("build-memory-mode").value,
+      language: $("build-lang").value,
+    };
     const jobsRaw = $("build-jobs").value.trim();
-    const payload = { language: lang };
     if (jobsRaw) payload.jobs = Number(jobsRaw);
     const res = await apiFetch("/api/build/start", {
       method: "POST",
@@ -623,7 +642,7 @@
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!data.started) alert(data.reason || "Could not start build");
+    if (!data.started) alert(data.reason || "Could not start WASM build");
   };
 
   $("btn-build-cancel").onclick = async () => {
@@ -631,31 +650,64 @@
   };
 
   $("btn-refresh-logs").onclick = refreshLogs;
-  $("btn-saves-refresh").onclick = refreshSaves;
-  $("btn-saves-download").onclick = async (e) => {
-    if (!authToken) return;
-    e.preventDefault();
-    const res = await apiFetch("/api/saves/download");
-    const blob = await res.blob();
+  $("btn-saves-refresh").onclick = listBrowserSaves;
+
+  $("btn-saves-export").onclick = () => {
+    if (!wasmModule || !wasmModule.FS) {
+      $("saves-msg").textContent = "Launch the WASM runtime first to export /user saves.";
+      return;
+    }
+    const files = {};
+    function walk(dir) {
+      for (const name of wasmModule.FS.readdir(dir)) {
+        if (name === "." || name === "..") continue;
+        const p = `${dir}/${name}`;
+        const st = wasmModule.FS.stat(p);
+        if (wasmModule.FS.isDir(st.mode)) walk(p);
+        else {
+          const bytes = wasmModule.FS.readFile(p);
+          let bin = "";
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          files[p] = btoa(bin);
+        }
+      }
+    }
+    walk("/user");
+    const blob = new Blob([JSON.stringify(files)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "hookshot-saves.zip";
+    a.download = "hookshot-wasm-saves.json";
     a.click();
     URL.revokeObjectURL(url);
+    $("saves-msg").textContent = `Exported ${Object.keys(files).length} file(s).`;
   };
 
-  $("btn-saves-upload").onclick = async () => {
-    const file = $("saves-upload-input").files[0];
-    if (!file) return;
-    $("saves-msg").textContent = "Uploading and restoring...";
-    const res = await apiFetch("/api/saves/upload", {
-      method: "POST",
-      body: await file.arrayBuffer(),
-    });
-    const data = await res.json();
-    $("saves-msg").textContent = data.ok ? `Restored ${data.count} file(s).` : `Error: ${data.error}`;
-    refreshSaves();
+  $("btn-saves-import").onclick = async () => {
+    const file = $("saves-import-input").files[0];
+    if (!file || !wasmModule || !wasmModule.FS) {
+      $("saves-msg").textContent = "Launch the WASM runtime and choose a .json export file.";
+      return;
+    }
+    const map = JSON.parse(await file.text());
+    let count = 0;
+    for (const [path, b64] of Object.entries(map)) {
+      if (!path.startsWith("/user/")) continue;
+      const parts = path.split("/").slice(1, -1);
+      let cur = "";
+      for (const part of parts) {
+        cur += "/" + part;
+        try { wasmModule.FS.mkdir(cur); } catch {}
+      }
+      const bin = atob(b64);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      wasmModule.FS.writeFile(path, u8);
+      count++;
+    }
+    syncSavesToIDBFS();
+    $("saves-msg").textContent = `Imported ${count} file(s) into browser storage.`;
+    listBrowserSaves();
   };
 
   $("btn-auth-submit").onclick = () => {
@@ -666,14 +718,13 @@
   };
 
   async function init() {
+    probeBrowserCaps();
     try {
       const res = await apiFetch("/api/status");
       const st = await res.json();
       updateStatusUI(st);
       connectWS();
-    } catch {
-      // auth modal shown if 401
-    }
+    } catch {}
   }
 
   init();

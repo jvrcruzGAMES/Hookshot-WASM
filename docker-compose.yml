@@ -1,34 +1,22 @@
 services:
-  hookshot:
+  hookshot-wasm:
     build:
       context: .
       dockerfile: Dockerfile
-    image: hookshot-server:latest
-    container_name: hookshot-server
+    image: hookshot-wasm:latest
+    container_name: hookshot-wasm
     restart: unless-stopped
-    shm_size: "2gb"
     ports:
       - "${HOOKSHOT_PORT:-8080}:8080"
-      - "${WEBRTC_UDP_RANGE:-40000-40100}:${WEBRTC_UDP_RANGE:-40000-40100}/udp"
     volumes:
-      - "${HOOKSHOT_DUMP_DIR:-./server-data/dump}:/data/dump:ro"
-      - "${HOOKSHOT_GAME_DIR:-./server-data/game}:/data/game"
-      - "${HOOKSHOT_SAVES_DIR:-./server-data/saves}:/data/saves"
-      - "${HOOKSHOT_WORK_DIR:-./server-data/work}:/data/work"
+      - "${HOOKSHOT_DUMP_DIR:-./wasm-data/dump}:/data/dump:ro"
+      - "${HOOKSHOT_DIST_DIR:-./wasm-data/dist}:/data/dist"
+      - "${HOOKSHOT_WORK_DIR:-./wasm-data/work}:/data/work"
     environment:
       HOOKSHOT_PORT: "8080"
-      WEBRTC_UDP_RANGE: "${WEBRTC_UDP_RANGE:-40000-40100}"
-      STREAM_WIDTH: "${STREAM_WIDTH:-1280}"
-      STREAM_HEIGHT: "${STREAM_HEIGHT:-720}"
-      STREAM_FPS: "${STREAM_FPS:-60}"
-      STREAM_BITRATE_KBPS: "${STREAM_BITRATE_KBPS:-10000}"
-      STREAM_ENCODER: "${STREAM_ENCODER:-auto}"
-      DISPLAY_BACKEND: "${DISPLAY_BACKEND:-auto}"
+      WASM_MEMORY_MODE: "${WASM_MEMORY_MODE:-wasm64}"
       HOOKSHOT_LANGUAGE: "${HOOKSHOT_LANGUAGE:-en-US}"
       HOOKSHOT_JOBS: "${HOOKSHOT_JOBS:-}"
       HOOKSHOT_AUTO_BUILD: "${HOOKSHOT_AUTO_BUILD:-false}"
-      HOOKSHOT_AUTO_START: "${HOOKSHOT_AUTO_START:-true}"
       HOOKSHOT_AUTH_TOKEN: "${HOOKSHOT_AUTH_TOKEN:-}"
-      WEBRTC_STUN_SERVER: "${WEBRTC_STUN_SERVER:-stun://stun.l.google.com:19302}"
-      WEBRTC_TURN_SERVER: "${WEBRTC_TURN_SERVER:-}"
       HOOKSHOT_NO_UPDATE_CHECK: "1"
