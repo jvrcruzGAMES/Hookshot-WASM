@@ -3,10 +3,41 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import hmac
 import os
 from typing import Mapping
 
 VALID_MEMORY_MODES = ("wasm64", "wasm32")
+AUTH_COOKIE_NAME = "hookshot_auth"
+
+
+def derive_auth_cookie(token: str) -> str:
+    """Derive a non-reversible session cookie value from the configured auth token."""
+    return hmac.new(token.encode("utf-8"), b"hookshot-session-v1", hashlib.sha256).hexdigest()
+
+
+def verify_auth_credentials(
+    expected_token: str,
+    *,
+    authorization: str = "",
+    query_token: str = "",
+    cookie_value: str = "",
+) -> bool:
+    """Validate Bearer header, query token, or derived session cookie against expected_token."""
+    if not expected_token:
+        return True
+    if authorization.startswith("Bearer "):
+        candidate = authorization[len("Bearer ") :].strip()
+        if candidate and hmac.compare_digest(candidate, expected_token):
+            return True
+    if query_token and hmac.compare_digest(query_token, expected_token):
+        return True
+    if cookie_value:
+        expected_cookie = derive_auth_cookie(expected_token)
+        if hmac.compare_digest(cookie_value, expected_cookie):
+            return True
+    return False
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:

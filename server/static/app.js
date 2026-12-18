@@ -57,8 +57,15 @@
     return h;
   }
 
+  function authUrl(url) {
+    if (!authToken) return url;
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}token=${encodeURIComponent(authToken)}`;
+  }
+
   async function apiFetch(url, opts = {}) {
     const res = await fetch(url, {
+      credentials: "same-origin",
       ...opts,
       headers: apiHeaders(opts.headers || {}),
     });
@@ -67,6 +74,19 @@
       throw new Error("Unauthorized");
     }
     return res;
+  }
+
+  async function ensureAuthSession() {
+    if (!authToken) return;
+    const res = await apiFetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: authToken }),
+    });
+    if (!res.ok) {
+      authModal.classList.remove("hidden");
+      throw new Error("Unauthorized");
+    }
   }
 
   function wsUrl() {
@@ -183,7 +203,10 @@
     $("runtime-progress").textContent = "Loading Emscripten WebAssembly module...";
 
     try {
-      await loadScript("/wasm/hookshot.js");
+      await ensureAuthSession();
+      if (typeof window.createHookshotModule !== "function") {
+        await loadScript(authUrl("/wasm/hookshot.js"));
+      }
       const createModule = window.createHookshotModule;
       if (typeof createModule !== "function") {
         throw new Error("createHookshotModule factory was not exported by /wasm/hookshot.js");
@@ -191,8 +214,9 @@
 
       wasmModule = await createModule({
         canvas,
-        arguments: ["/wasm/image.bin", "--romfs", "/romfs", "--user", "/user"],
-        locateFile: (path) => `/wasm/${path}`,
+        authToken,
+        arguments: [authUrl("/wasm/image.bin"), "--romfs", "/romfs", "--user", "/user"],
+        locateFile: (path) => authUrl(`/wasm/${path}`),
         print: (txt) => appendLogLine(`[wasm] ${txt}`),
         printErr: (txt) => appendLogLine(`[wasm:err] ${txt}`),
         onHookshotAudioReady: (ringPtr) => startAudioWorklet(ringPtr),
@@ -1015,11 +1039,29 @@
     listBrowserSaves();
   };
 
-  $("btn-auth-submit").onclick = () => {
-    authToken = $("auth-token-input").value.trim();
-    localStorage.setItem("hookshot_auth_token", authToken);
-    authModal.classList.add("hidden");
-    init();
+  $("btn-auth-submit").onclick = async () => {
+    const candidate = $("auth-token-input").value.trim();
+    const errEl = $("auth-error");
+    if (errEl) errEl.textContent = "Verifying token...";
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: candidate }),
+      });
+      if (!res.ok) {
+        if (errEl) errEl.textContent = "Invalid token (401 Unauthorized).";
+        return;
+      }
+      authToken = candidate;
+      localStorage.setItem("hookshot_auth_token", authToken);
+      if (errEl) errEl.textContent = "";
+      authModal.classList.add("hidden");
+      init();
+    } catch {
+      if (errEl) errEl.textContent = "Network error while verifying token.";
+    }
   };
 
   async function init() {

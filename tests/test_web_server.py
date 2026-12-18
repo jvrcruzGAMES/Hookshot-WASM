@@ -33,7 +33,7 @@ from server.build_manager import (  # noqa: E402
     resolve_local_ootw_path,
     resolve_romfs_file,
 )
-from server.config import ServerConfig  # noqa: E402
+from server.config import ServerConfig, derive_auth_cookie, verify_auth_credentials  # noqa: E402
 from wasm import build_wasm, make_wasm_game, ootw, rtgen_wasm  # noqa: E402
 
 
@@ -68,6 +68,26 @@ class WasmServerConfigTests(unittest.TestCase):
         self.assertEqual(cfg2.auth_token, "tok")
         self.assertEqual(cfg2.max_upload_mb, 8192)
         self.assertEqual(cfg2.import_dirs, ("/srv/bundles", "/data/dump"))
+
+    def test_auth_credentials_header_query_and_cookie(self):
+        self.assertTrue(verify_auth_credentials(""))
+        secret = "s3cr3t-token"
+        cookie = derive_auth_cookie(secret)
+        self.assertNotEqual(cookie, secret)
+        self.assertEqual(cookie, derive_auth_cookie(secret))
+
+        self.assertTrue(verify_auth_credentials(secret, authorization=f"Bearer {secret}"))
+        self.assertTrue(verify_auth_credentials(secret, query_token=secret))
+        self.assertTrue(verify_auth_credentials(secret, cookie_value=cookie))
+
+        self.assertFalse(verify_auth_credentials(secret))
+        self.assertFalse(verify_auth_credentials(secret, authorization="Bearer wrong"))
+        self.assertFalse(verify_auth_credentials(secret, query_token="wrong"))
+        self.assertFalse(verify_auth_credentials(secret, cookie_value=secret))
+
+        app_js = (ROOT / "server" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('authUrl("/wasm/hookshot.js")', app_js)
+        self.assertIn("/api/auth/login", app_js)
 
 
 class RomfsAndBuildManagerTests(unittest.TestCase):

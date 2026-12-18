@@ -28,7 +28,12 @@ from server.build_manager import (  # noqa: E402
     discover_dump,
     resolve_romfs_file,
 )
-from server.config import ServerConfig  # noqa: E402
+from server.config import (  # noqa: E402
+    AUTH_COOKIE_NAME,
+    ServerConfig,
+    derive_auth_cookie,
+    verify_auth_credentials,
+)
 
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("application/javascript", ".js")
@@ -53,17 +58,32 @@ ALLOWED_WASM_ARTIFACTS = {
 
 
 def _check_auth(request: web.Request, token: str) -> bool:
-    if not token:
+    return verify_auth_credentials(
+        token,
+        authorization=request.headers.get("Authorization", ""),
+        query_token=request.query.get("token", ""),
+        cookie_value=request.cookies.get(AUTH_COOKIE_NAME, ""),
+    )
+
+
+def _is_https_request(request: web.Request) -> bool:
+    if request.secure:
         return True
-    header = request.headers.get("Authorization", "")
-    if header.startswith("Bearer "):
-        candidate = header[len("Bearer ") :].strip()
-        if hmac.compare_digest(candidate, token):
-            return True
-    q_token = request.query.get("token", "")
-    if q_token and hmac.compare_digest(q_token, token):
-        return True
-    return False
+    fwd_proto = request.headers.get("X-Forwarded-Proto", "")
+    return fwd_proto.split(",")[0].strip().lower() == "https"
+
+
+def _set_auth_cookie(request: web.Request, resp: web.StreamResponse, token: str) -> None:
+    if not token or resp.prepared:
+        return
+    resp.set_cookie(
+        AUTH_COOKIE_NAME,
+        derive_auth_cookie(token),
+        httponly=True,
+        samesite="Lax",
+        path="/",
+        secure=_is_https_request(request),
+    )
 
 
 def create_app(config: ServerConfig | None = None) -> web.Application:
@@ -112,15 +132,45 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
     async def auth_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
         path = request.path
         protected = path.startswith("/api/") or path.startswith("/wasm/") or path.startswith("/romfs/") or path == "/ws"
-        if path == "/api/health" or not protected:
+        if path in ("/api/health", "/api/auth/login", "/api/auth/logout") or not protected:
             return await handler(request)
         if not _check_auth(request, cfg.auth_token):
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
-        return await handler(request)
+        resp = await handler(request)
+        if cfg.auth_token and not resp.prepared:
+            expected_cookie = derive_auth_cookie(cfg.auth_token)
+            cur_cookie = request.cookies.get(AUTH_COOKIE_NAME, "")
+            if not cur_cookie or not hmac.compare_digest(cur_cookie, expected_cookie):
+                _set_auth_cookie(request, resp, cfg.auth_token)
+        return resp
 
     app = web.Application(middlewares=[coop_coep_middleware, auth_middleware], client_max_size=0)
     app["config"] = cfg
     app["manager"] = manager
+
+    async def handle_auth_login(request: web.Request) -> web.Response:
+        candidate = ""
+        header = request.headers.get("Authorization", "")
+        if header.startswith("Bearer "):
+            candidate = header[len("Bearer ") :].strip()
+        elif request.can_read_body:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    candidate = str(body.get("token") or "").strip()
+            except Exception:
+                pass
+        if cfg.auth_token and (not candidate or not hmac.compare_digest(candidate, cfg.auth_token)):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        resp = web.json_response({"ok": True, "auth_required": bool(cfg.auth_token)})
+        if cfg.auth_token:
+            _set_auth_cookie(request, resp, cfg.auth_token)
+        return resp
+
+    async def handle_auth_logout(_request: web.Request) -> web.Response:
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(AUTH_COOKIE_NAME, path="/")
+        return resp
 
     async def handle_health(_request: web.Request) -> web.Response:
         bundle = manager.bundle_artifacts()
@@ -434,6 +484,8 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/health", handle_health)
+    app.router.add_post("/api/auth/login", handle_auth_login)
+    app.router.add_post("/api/auth/logout", handle_auth_logout)
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/api/logs", handle_logs)
     app.router.add_post("/api/dump/check", handle_dump_check)

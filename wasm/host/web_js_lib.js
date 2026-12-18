@@ -8,6 +8,10 @@ mergeInto(LibraryManager.library, {
     try {
       var xhr = new XMLHttpRequest();
       xhr.open("GET", url, false);
+      xhr.withCredentials = true;
+      if (typeof Module !== "undefined" && Module.authToken) {
+        xhr.setRequestHeader("Authorization", "Bearer " + Module.authToken);
+      }
       xhr.responseType = "arraybuffer";
       xhr.send(null);
       if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
@@ -28,6 +32,10 @@ mergeInto(LibraryManager.library, {
     try {
       var xhr = new XMLHttpRequest();
       xhr.open("GET", url, false);
+      xhr.withCredentials = true;
+      if (typeof Module !== "undefined" && Module.authToken) {
+        xhr.setRequestHeader("Authorization", "Bearer " + Module.authToken);
+      }
       xhr.responseType = "arraybuffer";
       xhr.send(null);
       if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) return 0;
@@ -54,6 +62,10 @@ mergeInto(LibraryManager.library, {
     try {
       var xhr = new XMLHttpRequest();
       xhr.open("GET", url, false);
+      xhr.withCredentials = true;
+      if (typeof Module !== "undefined" && Module.authToken) {
+        xhr.setRequestHeader("Authorization", "Bearer " + Module.authToken);
+      }
       xhr.setRequestHeader("Range", "bytes=" + off + "-" + (off + len - 1));
       xhr.responseType = "arraybuffer";
       xhr.send(null);
