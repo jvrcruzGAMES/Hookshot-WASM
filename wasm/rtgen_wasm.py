@@ -49,7 +49,9 @@ extern uint8_t a64_dirty[A64_DIRTY_PAGES];
 SETJMP_OLD = "void **recomp_sj_push(Ctx *A64_NOESC c, uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3);"
 SETJMP_NEW = """#ifdef __EMSCRIPTEN__
 #include <setjmp.h>
-#define recomp_sj_setjmp(buf) setjmp(*(jmp_buf *)(void *)(buf))
+extern __inline__ __attribute__((__gnu_inline__, __always_inline__, returns_twice)) int recomp_sj_setjmp(void **buf) {
+    return setjmp(*(jmp_buf *)(void *)buf);
+}
 #endif
 void **recomp_sj_push(Ctx *A64_NOESC c, uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3);"""
 
@@ -120,6 +122,14 @@ LOOKUP_FN_NEW = """A64Fn a64_lookup(uint64_t addr) {
 SUBS = {
     "a64.h": [
         (
+            "#include <string.h>",
+            "#include <string.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif",
+        ),
+        (
+            "#define A64_INLINE static inline __attribute__((always_inline))",
+            "#ifdef __cplusplus\n#define A64_INLINE inline __attribute__((always_inline))\n#else\n#define A64_INLINE static inline __attribute__((always_inline))\n#endif",
+        ),
+        (
             THREAD_LINE,
             THREAD_LINE.replace(
                 "\n} GuestContext;",
@@ -130,6 +140,10 @@ SUBS = {
         ("#define A64_PTR(a) (A64_MEM + (uint32_t)(a))", ADDR64_WASM),
         (MARK_OLD, MARK_NEW),
         (SETJMP_OLD, SETJMP_NEW),
+        (
+            "#define recomp_clrex a64_i_clrex\n#define recomp_barrier a64_i_barrier\n#endif\n#endif",
+            "#define recomp_clrex a64_i_clrex\n#define recomp_barrier a64_i_barrier\n#endif\n#ifdef __cplusplus\n}\n#endif\n#endif",
+        ),
     ],
     "a64_rt.c": [
         (LOOKUP_OLD, LOOKUP_NEW),

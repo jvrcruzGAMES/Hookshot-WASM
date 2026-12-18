@@ -1,7 +1,7 @@
 /* Emscripten browser canvas display bridge for Hookshot. */
 #include <windows.h>
-#include "../host/hos.h"
-#include "../host/hos_sdl.h"
+#include "hos.h"
+#include "hos_sdl.h"
 #include <emscripten.h>
 #include <stdint.h>
 
@@ -63,7 +63,6 @@ void hos_window_closed_exit(void) {
 int hos_display_owns_sdl(void) { return 0; }
 void hos_display_paste(void) {}
 void hos_renderer_wait(void) {}
-void hos_input_clear_toggles(void) {}
 int hos_wheel_notches_take(void) { return 0; }
 void hos_wheel_mouse_open(int open) { (void)open; }
 int hos_wheel_pointer(int32_t *x, int32_t *y, int32_t *w, int32_t *h, int *clicked, int32_t *click_x, int32_t *click_y) {

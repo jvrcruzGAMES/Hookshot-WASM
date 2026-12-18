@@ -50,7 +50,12 @@ typedef const char *LPCSTR;
 typedef wchar_t *PWSTR, *LPWSTR;
 typedef const wchar_t *PCWSTR, *LPCWSTR;
 typedef DWORD *LPDWORD;
+typedef ULONG *PULONG;
+typedef ULONG_PTR *PULONG_PTR;
 typedef LONG HRESULT;
+#ifndef E_FAIL
+#define E_FAIL ((HRESULT)0x80004005L)
+#endif
 typedef DWORD COLORREF;
 typedef void (*FARPROC)(void);
 typedef union { struct { DWORD LowPart; LONG HighPart; } u; int64_t QuadPart; } LARGE_INTEGER;

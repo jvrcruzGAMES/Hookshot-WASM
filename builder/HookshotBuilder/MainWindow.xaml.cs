@@ -18,7 +18,7 @@ namespace HookshotBuilder;
 public partial class MainWindow : Window
 {
     const long NeededBytes = 45L << 30;   // (measured 2026-11-09: the game data 24.4 GB, the shader caches ~8 GB, the game 0.4 GB, the build files ~5 GB at their peak; the rest headroom)
-    const long NeededWasmBytes = 10L << 30;
+    const long NeededWasmBytes = 60L << 30;
     static string DefaultWasmOut => System.IO.Path.Combine(BuilderHome.DefaultGame, "hookshot.ootw");
     Language lang = Strings.Default();
     string T(S s) => (int)s < lang.Text.Length ? lang.Text[(int)s] : Strings.All[0].Text[(int)s];
@@ -226,7 +226,7 @@ public partial class MainWindow : Window
         {
             mode = Mode.Build;
             FilesTitle.Text = "Build WebAssembly bundle (.ootw)";
-            FilesSub.Text = "Compile your game's WASM files on this PC into an LZMA-compressed .ootw archive, ready to upload to your server.";
+            FilesSub.Text = "Compile your game's WASM files and RomFS assets on this PC into a Zstandard-compressed .ootw archive, ready to upload to your server.";
             BuildButton.Content = "Build .ootw bundle";
             BuildButton.IsEnabled = SourceReady && OutPath.Text.Length > 2;
             AboutText.Visibility = Visibility.Visible;
@@ -1086,6 +1086,8 @@ public partial class MainWindow : Window
                 "--out", wasmDist,
                 "--work", Storage.Work,
                 "--ootw", ootwPath,
+                "--include-romfs",
+                "--zstd-level", "22",
                 "--language", lang.Code,
                 "--memory-mode", SelectedWasmMemory,
             });
@@ -1203,7 +1205,7 @@ public partial class MainWindow : Window
         ("lift", "Translate the game to PC code"),
         ("compile", "Compile to WebAssembly (Emscripten)"),
         ("finish", "Package image.bin and metadata"),
-        ("pack", "Compress .ootw bundle (LZMA)"),
+        ("pack", "Compress .ootw bundle (Zstandard level 22)"),
     };
     static readonly Dictionary<string, (double From, double Size)> WasmWeights = new()
     {
@@ -1443,10 +1445,10 @@ public partial class MainWindow : Window
         }
         if (current == "pack")
         {
-            BuildNote.Text = "Compressing .ootw bundle with LZMA…";
+            BuildNote.Text = "Compressing .ootw bundle with Zstandard (max compression)…";
             return;
         }
-        BuildNote.Text = (updating ? "Working…" : lastBuildWasWasm ? "Compiling to WebAssembly & LZMA" : "About 45 minutes on a fast PC, longer on a slower one") + tail;
+        BuildNote.Text = (updating ? "Working…" : lastBuildWasWasm ? "Compiling to WebAssembly & Zstandard" : "About 45 minutes on a fast PC, longer on a slower one") + tail;
     }
 
     static string Clock(TimeSpan t) => $"{(int)t.TotalMinutes}:{t.Seconds:00}";

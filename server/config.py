@@ -54,7 +54,8 @@ class ServerConfig:
     jobs: int | None = None
     auto_build: bool = False
     auth_token: str = ""
-    max_upload_mb: int = 4096
+    max_upload_mb: int = 0
+    import_dirs: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "ServerConfig":
@@ -70,6 +71,9 @@ class ServerConfig:
             "/app" if os.path.isdir("/app/nx2") else default_root
         )
 
+        raw_import_dirs = (env.get("HOOKSHOT_IMPORT_DIRS") or "").strip()
+        import_dirs = tuple(p.strip() for p in raw_import_dirs.split(os.pathsep) if p.strip()) if raw_import_dirs else ()
+
         return cls(
             port=_parse_int(env.get("HOOKSHOT_PORT"), 8080, 1, 65535),
             repo_root=repo_root,
@@ -81,5 +85,6 @@ class ServerConfig:
             jobs=_parse_optional_positive_int(env.get("HOOKSHOT_JOBS")),
             auto_build=_parse_bool(env.get("HOOKSHOT_AUTO_BUILD"), False),
             auth_token=(env.get("HOOKSHOT_AUTH_TOKEN") or "").strip(),
-            max_upload_mb=_parse_int(env.get("HOOKSHOT_MAX_UPLOAD_MB"), 4096, 0, 65536),
+            max_upload_mb=_parse_int(env.get("HOOKSHOT_MAX_UPLOAD_MB"), 0, 0, 262144),
+            import_dirs=import_dirs,
         )

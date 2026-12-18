@@ -1,5 +1,7 @@
 #include "wgpu_internal.h"
-#include "../host/hos.h"
+extern "C" {
+#include "hos.h"
+}
 #include <emscripten.h>
 #include <algorithm>
 #include <cstdio>

@@ -1,7 +1,7 @@
 /* Emscripten HID shim: shared atomic browser keyboard, mouse, pointer lock, and Gamepad API input. */
 #include <windows.h>
 #include <xinput.h>
-#include "../host/hos.h"
+#include "hos.h"
 #include "../gpu/vk/vk_api.h"
 #include <emscripten.h>
 #include <math.h>

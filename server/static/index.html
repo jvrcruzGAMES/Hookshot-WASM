@@ -110,9 +110,9 @@
 
         <section id="tab-build" class="tab-panel">
           <div class="card">
-            <h3>Upload Precompiled .ootw Bundle (LZMA)</h3>
+            <h3>Upload Precompiled .ootw Bundle (Zstandard)</h3>
             <p class="muted-note">
-              Compile your game's WASM bundle on your PC with <code>HookshotBuilder.exe</code> (target: <em>WebAssembly bundle (.ootw, LZMA)</em>), then upload it here.
+              Compile your game's WASM + RomFS bundle on your PC with <code>HookshotBuilder.exe</code> (target: <em>WebAssembly bundle (.ootw, Zstandard)</em>), then upload it here.
             </p>
             <div id="ootw-dropzone" class="dropzone" tabindex="0">
               <input id="ootw-file-input" type="file" accept=".ootw" class="dropzone-input" />
@@ -121,11 +121,32 @@
             </div>
             <div class="btn-row">
               <button id="btn-ootw-upload" class="btn btn-primary" disabled>Upload &amp; Install .ootw</button>
+              <button id="btn-ootw-cancel" class="btn btn-danger" disabled>Cancel Upload</button>
             </div>
             <div class="progress-wrap">
               <div id="ootw-progress-bar" class="progress-bar" style="width: 0%"></div>
             </div>
             <p id="ootw-status-text" class="muted-note">Waiting for .ootw archive</p>
+          </div>
+
+          <div class="card">
+            <h3>Import .ootw from Server Filesystem</h3>
+            <p class="muted-note">
+              Install an <code>.ootw</code> bundle already placed on the server (faster for multi-GB bundles with RomFS; no browser upload needed).
+            </p>
+            <div class="btn-row">
+              <select id="ootw-local-select">
+                <option value="">Scanning server folders...</option>
+              </select>
+            </div>
+            <div class="upload-row">
+              <input id="ootw-local-path" type="text" placeholder="/data/dump/hookshot.ootw" />
+            </div>
+            <div class="btn-row">
+              <button id="btn-ootw-import" class="btn btn-primary">Import from Path</button>
+              <button id="btn-ootw-local-refresh" class="btn">Scan Folders</button>
+            </div>
+            <p id="ootw-import-status" class="muted-note">Select a detected bundle or enter a server path</p>
           </div>
 
           <div class="card">

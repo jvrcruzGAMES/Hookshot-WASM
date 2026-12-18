@@ -8,15 +8,266 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from server.config import ServerConfig
 from wasm.ootw import OotwError, unpack_ootw
+
+DEFAULT_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
+MIN_UPLOAD_CHUNK_BYTES = 1 * 1024 * 1024
+MAX_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024
+_UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+class UploadError(RuntimeError):
+    """Base error for chunked .ootw uploads."""
+
+
+class UploadNotFoundError(UploadError):
+    """Raised when an upload session ID does not exist."""
+
+
+class UploadTooLargeError(UploadError):
+    """Raised when an upload exceeds max_bytes."""
+
+
+class ChunkOffsetError(UploadError):
+    """Raised when a chunk offset is out of sequence."""
+
+    def __init__(self, expected_offset: int, message: str | None = None):
+        self.expected_offset = expected_offset
+        super().__init__(message or f"Unexpected chunk offset; expected {expected_offset}")
+
+
+class ChunkedUploadStore:
+    """Manages resumable chunked .ootw uploads on disk under work_dir/.uploads."""
+
+    def __init__(self, work_dir: str | Path):
+        self.root = Path(work_dir) / ".uploads"
+
+    def _validate_id(self, upload_id: str) -> str:
+        if not isinstance(upload_id, str) or not _UPLOAD_ID_RE.fullmatch(upload_id):
+            raise UploadNotFoundError(f"Unknown upload session: {upload_id!r}")
+        return upload_id
+
+    def _paths(self, upload_id: str) -> tuple[Path, Path]:
+        uid = self._validate_id(upload_id)
+        return self.root / f"{uid}.ootw.part", self.root / f"{uid}.json"
+
+    def cleanup_stale(self, max_age_seconds: int = 86400) -> int:
+        if not self.root.is_dir():
+            return 0
+        now = time.time()
+        removed = 0
+        for p in list(self.root.iterdir()):
+            if not (p.name.endswith(".json") or p.name.endswith(".ootw.part")):
+                continue
+            try:
+                if now - p.stat().st_mtime > max_age_seconds:
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def init_upload(
+        self,
+        filename: str,
+        total_size: int,
+        *,
+        chunk_size: int | None = None,
+        max_bytes: int = 0,
+    ) -> dict[str, Any]:
+        if total_size <= 0:
+            raise UploadError("Uploaded .ootw archive must have total_size > 0")
+        if max_bytes and total_size > max_bytes:
+            raise UploadTooLargeError(f"Upload exceeds {max_bytes // (1024 * 1024)} MB limit")
+
+        chosen_chunk = DEFAULT_UPLOAD_CHUNK_BYTES if chunk_size is None else int(chunk_size)
+        chosen_chunk = max(MIN_UPLOAD_CHUNK_BYTES, min(MAX_UPLOAD_CHUNK_BYTES, chosen_chunk))
+        safe_name = os.path.basename((filename or "").replace("\\", "/")).strip() or "bundle.ootw"
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cleanup_stale()
+
+        upload_id = secrets.token_hex(16)
+        part_path, meta_path = self._paths(upload_id)
+        part_path.write_bytes(b"")
+        meta: dict[str, Any] = {
+            "upload_id": upload_id,
+            "filename": safe_name,
+            "total_size": int(total_size),
+            "chunk_size": chosen_chunk,
+            "received": 0,
+            "created_at": time.time(),
+        }
+        meta_path.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+        return dict(meta)
+
+    def _load_meta(self, upload_id: str) -> tuple[dict[str, Any], Path, Path]:
+        part_path, meta_path = self._paths(upload_id)
+        if not meta_path.is_file() or not part_path.is_file():
+            raise UploadNotFoundError(f"Upload session not found: {upload_id}")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise UploadNotFoundError(f"Corrupt upload session metadata: {upload_id}") from exc
+        if not isinstance(meta, dict):
+            raise UploadNotFoundError(f"Invalid upload session metadata: {upload_id}")
+        return meta, part_path, meta_path
+
+    def begin_chunk(self, upload_id: str, offset: int) -> tuple[dict[str, Any], Path]:
+        if offset < 0:
+            raise UploadError("Chunk offset must be >= 0")
+        meta, part_path, _meta_path = self._load_meta(upload_id)
+        current_size = part_path.stat().st_size
+        if offset > current_size:
+            raise ChunkOffsetError(current_size)
+        return meta, part_path
+
+    def finish_chunk(self, upload_id: str, meta: dict[str, Any], new_size: int) -> dict[str, Any]:
+        _part_path, meta_path = self._paths(upload_id)
+        updated = dict(meta)
+        updated["received"] = int(new_size)
+        updated["updated_at"] = time.time()
+        meta_path.write_text(json.dumps(updated, separators=(",", ":")), encoding="utf-8")
+        return {
+            "upload_id": upload_id,
+            "received": int(new_size),
+            "total_size": int(updated["total_size"]),
+        }
+
+    def write_chunk(
+        self,
+        upload_id: str,
+        offset: int,
+        data: bytes,
+        *,
+        max_bytes: int = 0,
+    ) -> dict[str, Any]:
+        meta, part_path = self.begin_chunk(upload_id, offset)
+        end_pos = offset + len(data)
+        total_size = int(meta["total_size"])
+        if end_pos > total_size:
+            raise UploadError(f"Chunk exceeds declared total_size ({end_pos} > {total_size})")
+        if max_bytes and end_pos > max_bytes:
+            raise UploadTooLargeError(f"Upload exceeds {max_bytes // (1024 * 1024)} MB limit")
+        with open(part_path, "r+b") as f:
+            f.seek(offset)
+            if data:
+                f.write(data)
+            f.truncate(end_pos)
+        return self.finish_chunk(upload_id, meta, end_pos)
+
+    def complete_upload(self, upload_id: str) -> tuple[Path, str]:
+        meta, part_path, _meta_path = self._load_meta(upload_id)
+        actual_size = part_path.stat().st_size
+        total_size = int(meta["total_size"])
+        if actual_size != total_size:
+            raise UploadError(f"Incomplete upload: received {actual_size} of {total_size} bytes")
+        return part_path, str(meta["filename"])
+
+    def cleanup(self, upload_id: str) -> bool:
+        try:
+            part_path, meta_path = self._paths(upload_id)
+        except UploadNotFoundError:
+            return False
+        existed = False
+        for p in (part_path, meta_path):
+            try:
+                if p.exists():
+                    p.unlink()
+                    existed = True
+            except OSError:
+                pass
+        return existed
+
+
+def discover_local_ootw(search_dirs: Iterable[str | Path]) -> list[dict[str, Any]]:
+    """Find readable .ootw files in top-level and 1-level subdirectories of search_dirs."""
+    seen_roots: set[Path] = set()
+    seen_files: set[Path] = set()
+    results: list[dict[str, Any]] = []
+
+    def _maybe_add(p: Path) -> None:
+        if not p.is_file() or p.suffix.lower() != ".ootw":
+            return
+        try:
+            resolved = p.resolve()
+            if resolved in seen_files:
+                return
+            st = resolved.stat()
+        except OSError:
+            return
+        seen_files.add(resolved)
+        results.append(
+            {
+                "path": str(resolved),
+                "name": p.name,
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+            }
+        )
+
+    for raw_root in search_dirs:
+        if not raw_root:
+            continue
+        root = Path(raw_root)
+        if not root.is_dir():
+            continue
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            continue
+        if resolved_root in seen_roots:
+            continue
+        seen_roots.add(resolved_root)
+
+        try:
+            entries = sorted(resolved_root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_file():
+                _maybe_add(entry)
+            elif entry.is_dir() and not entry.is_symlink():
+                try:
+                    sub_entries = sorted(entry.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for sub in sub_entries:
+                    if sub.name.startswith("."):
+                        continue
+                    _maybe_add(sub)
+
+    results.sort(key=lambda item: (item["name"].lower(), item["path"]))
+    return results
+
+
+def resolve_local_ootw_path(raw_path: str, allowed_roots: Iterable[str | Path] = ()) -> Path:
+    """Validate and resolve a server-local .ootw path, enforcing allowed_roots when non-empty."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise OotwError("Please provide a valid server file path to a .ootw bundle")
+    resolved = Path(cleaned).expanduser().resolve()
+    roots = [Path(r).expanduser().resolve() for r in allowed_roots if str(r).strip()]
+    if roots and not any(resolved.is_relative_to(r) for r in roots):
+        allowed_str = ", ".join(str(r) for r in roots)
+        raise OotwError(f"Path must be inside configured import folders ({allowed_str}): {resolved}")
+    if not resolved.is_file():
+        raise OotwError(f".ootw file not found on server: {resolved}")
+    if resolved.suffix.lower() != ".ootw":
+        raise OotwError(f"Expected a .ootw file, got: {resolved.name}")
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -474,7 +725,7 @@ class WasmBuildManager:
             self.build_state = BuildState(
                 status="running",
                 stage="unpack",
-                stage_text=f"Decompressing {filename} (LZMA)...",
+                stage_text=f"Decompressing {filename}...",
                 progress=0.5,
                 started_at=started_at,
             )
@@ -495,9 +746,10 @@ class WasmBuildManager:
                 self.build_state.stage = "done"
                 self.build_state.progress = 1.0
                 self.build_state.stage_text = f"Installed {filename}"
+                file_count = res.get("file_count", len(res.get("files", ())))
                 msg = (
                     f"[ootw] Installed {filename} "
-                    f"({len(res['files'])} file(s), {res['extracted_bytes'] / (1024 * 1024):.1f} MB extracted)"
+                    f"({file_count} file(s), {res['extracted_bytes'] / (1024 * 1024):.1f} MB extracted)"
                 )
                 self._append_log(msg)
                 await self._emit({"type": "log", "line": msg})
@@ -522,6 +774,23 @@ class WasmBuildManager:
                 return {"ok": False, "error": str(exc)}
             finally:
                 self._installing = False
+
+    def local_ootw_search_dirs(self) -> list[str]:
+        if self.config.import_dirs:
+            return list(self.config.import_dirs)
+        return [self.config.dump_dir, self.config.work_dir, self.config.dist_dir]
+
+    def list_local_ootw(self) -> list[dict[str, Any]]:
+        return discover_local_ootw(self.local_ootw_search_dirs())
+
+    async def import_local_ootw(self, raw_path: str) -> dict[str, Any]:
+        try:
+            resolved = resolve_local_ootw_path(raw_path, self.config.import_dirs)
+        except OotwError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._append_log(f"[ootw] Importing local bundle {resolved}...")
+        await self._emit({"type": "log", "line": f"[ootw] Importing local bundle {resolved}..."})
+        return await self.install_ootw(resolved, filename=resolved.name)
 
     async def cancel_build(self) -> dict[str, Any]:
         proc = self._build_proc

@@ -29,6 +29,7 @@ struct ResolutionScalingInfo {
 struct Values {
     bool disable_shader_loop_safety_checks{false};
     Constant<bool> fix_bloom_effects{};
+    Constant<bool> rescale_hack{};
     bool renderer_debug{false};
     ResolutionScalingInfo resolution_info{};
 };

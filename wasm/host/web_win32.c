@@ -3,7 +3,7 @@
 #define _GNU_SOURCE
 #include <windows.h>
 #include "a64.h"
-#include "../host/hos.h"
+#include "hos.h"
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <math.h>

@@ -1,9 +1,12 @@
 /* WebGPU NVN2 command-stream replay implementing the wgr_* interface (host/rx_backend.c). */
 #include "wgpu_internal.h"
+extern "C" {
 #include "a64.h"
-#include "../host/hos.h"
+#include "hos.h"
+}
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 

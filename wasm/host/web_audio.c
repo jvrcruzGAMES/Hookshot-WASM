@@ -3,7 +3,7 @@
    so either path streams 48 kHz stereo PCM to the browser AudioWorklet. */
 #include <windows.h>
 #include <mmsystem.h>
-#include "../host/hos.h"
+#include "hos.h"
 #include "../host/hos_sdl.h"
 #include <emscripten.h>
 #include <pthread.h>

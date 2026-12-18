@@ -146,7 +146,7 @@
                         AutomationProperties.Name="Build target" AutomationProperties.LabeledBy="{Binding ElementName=TargetLabel}"
                         SelectionChanged="TargetChanged">
                 <ComboBoxItem Content="Windows PC (hookshot.exe)" Tag="windows"/>
-                <ComboBoxItem Content="WebAssembly bundle (.ootw, LZMA)" Tag="wasm"/>
+                <ComboBoxItem Content="WebAssembly bundle (.ootw, Zstandard)" Tag="wasm"/>
               </ComboBox>
             </StackPanel>
             <StackPanel x:Name="WasmMemoryPanel" Grid.Column="2" Visibility="Collapsed">

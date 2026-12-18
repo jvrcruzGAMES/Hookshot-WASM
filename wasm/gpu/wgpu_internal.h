@@ -84,6 +84,7 @@ struct WgpuContext {
 
     // GPU resource caches
     std::unordered_map<uint64_t, WGPUBuffer> pool_buffers;
+    std::unordered_map<uint64_t, uint64_t> pool_sizes;
     std::unordered_map<uint64_t, WgpuTextureEntry> textures;
     std::unordered_map<uint64_t, WgpuProgramEntry> programs;
     std::unordered_map<uint64_t, WGPURenderPipeline> render_pipelines;

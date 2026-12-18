@@ -13,7 +13,7 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/sysinfo.h>
@@ -146,9 +146,11 @@ void hos_alloc_gave_up(size_t n, const char *what) {
 #ifdef _WIN32
     MEMORYSTATUSEX m = {.dwLength = sizeof m};
     if (GlobalMemoryStatusEx(&m)) left = m.ullAvailPageFile >> 20;
-#else
+#elif !defined(__EMSCRIPTEN__)
     struct sysinfo si;
     if (!sysinfo(&si)) left = ((unsigned long long)si.freeram + si.bufferram + si.freeswap) * si.mem_unit >> 20;
+#else
+    left = 4096;
 #endif
     char bytes[64] = "", size[48] = "";   /* ("n bytes of host memory " and " (n bytes)", or nothing when the size is not known) */
     if (n) snprintf(bytes, sizeof bytes, "%zu bytes of host memory ", n), snprintf(size, sizeof size, " (%zu bytes)", n);
@@ -533,7 +535,7 @@ static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
         }
         hos_log("%s", hb);
     }
-#else
+#elif !defined(__EMSCRIPTEN__)
     {   /* (hookshot) Linux: the host stack as module+offset, from glibc (the frames above the signal's included): the
            x64 unwind data is Windows' */
         void *pcs[24];

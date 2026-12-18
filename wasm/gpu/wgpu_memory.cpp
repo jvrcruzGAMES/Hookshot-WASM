@@ -1,6 +1,8 @@
 #include "wgpu_internal.h"
+extern "C" {
 #include "a64.h"
-#include "../host/hos.h"
+#include "hos.h"
+}
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -19,18 +21,15 @@ WGPUBuffer memory_get_or_create_buffer(uint64_t gpu_addr, uint64_t min_size) {
     auto& c = ctx();
     if (!c.ready || !gpu_addr) return c.fallback_buf;
 
-    // Look up by pool range or exact address
-    uint64_t pools[128][2]{};
-    const int npools = nvn_gpu_pools(pools, 128);
+    // Look up by tracked pool range or exact address
     uint64_t base = gpu_addr;
     uint64_t size = align_up(std::max<uint64_t>(min_size, 4096), 256);
 
-    for (int i = 0; i < npools; i++) {
-        const uint64_t p_lo = pools[i][0];
-        const uint64_t p_hi = p_lo + pools[i][1];
+    for (const auto& [p_lo, p_sz] : c.pool_sizes) {
+        const uint64_t p_hi = p_lo + p_sz;
         if (gpu_addr >= p_lo && gpu_addr < p_hi) {
             base = p_lo;
-            size = std::max<uint64_t>(pools[i][1], align_up(min_size, 256));
+            size = std::max<uint64_t>(p_sz, align_up(min_size, 256));
             break;
         }
     }
@@ -59,6 +58,7 @@ WGPUBuffer memory_get_or_create_buffer(uint64_t gpu_addr, uint64_t min_size) {
         }
     }
     c.pool_buffers[base] = buf;
+    c.pool_sizes[base] = bd.size;
     return buf;
 }
 
@@ -66,17 +66,11 @@ void memory_sync_dirty_pages() {
     auto& c = ctx();
     if (!c.ready) return;
 
-    uint64_t pools[128][2]{};
-    const int npools = nvn_gpu_pools(pools, 128);
-    for (int i = 0; i < npools; i++) {
-        const uint64_t gpu_lo = pools[i][0];
-        const uint64_t sz = pools[i][1];
+    for (const auto& [gpu_lo, buf] : c.pool_buffers) {
+        auto sit = c.pool_sizes.find(gpu_lo);
+        const uint64_t sz = (sit != c.pool_sizes.end()) ? sit->second : 0;
         const uint64_t guest_lo = nvn_gpu_guest(gpu_lo);
         if (!guest_lo || !sz) continue;
-
-        auto it = c.pool_buffers.find(gpu_lo);
-        if (it == c.pool_buffers.end()) continue;
-        WGPUBuffer buf = it->second;
 
 #ifdef A64_WRITE_TRACK
         const uint64_t p0 = guest_lo >> 12;

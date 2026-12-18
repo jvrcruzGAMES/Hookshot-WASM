@@ -1,5 +1,7 @@
 #include "wgpu_internal.h"
-#include "../host/hos.h"
+extern "C" {
+#include "hos.h"
+}
 
 #include <cstring>
 #include <vector>
@@ -96,6 +98,7 @@ private:
     std::array<uint64_t, 16> cbufs_;
     std::array<u32, 3> wg_;
     u32 lmem_;
+    u32 local_memory{};
 };
 
 Shader::Stage map_nvn_stage(int nvn_stage) {
@@ -171,7 +174,7 @@ void compile_stage(WgpuContext& c, const nvn_stage_data& sd, const std::array<ui
     std::memcpy(native.data(), raw.data() + 128, n_insns * sizeof(Shader::Ampere::Instruction));
 
     const auto lowered = Shader::Ampere::LowerToMaxwell(native);
-    if (!lowered || lowered.words.empty()) {
+    if (!lowered || lowered.instructions.empty()) {
         hos_log("wgpu_shader: Ampere->Maxwell lowering failed for key %016llx (stage %d)",
                 (unsigned long long)out.key, st_byte);
         return;
@@ -179,12 +182,13 @@ void compile_stage(WgpuContext& c, const nvn_stage_data& sd, const std::array<ui
 
     const Shader::Stage stage = map_nvn_stage(st_byte);
     const uint8_t* c1_ptr = (c1_off + c1_sz <= raw.size()) ? (raw.data() + c1_off) : nullptr;
-    WgpuShaderEnv env(lowered.words, c1_ptr, c1_sz, stage, cbuf_addrs, out.workgroup_size, lmem);
+    WgpuShaderEnv env(lowered.instructions, c1_ptr, c1_sz, stage, cbuf_addrs, out.workgroup_size, lmem);
 
     try {
         Shader::ObjectPool<Shader::IR::Inst> inst_pool;
         Shader::ObjectPool<Shader::IR::Block> block_pool;
-        Shader::Maxwell::Flow::CFG cfg(env, block_pool, env.StartAddress());
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_block_pool;
+        Shader::Maxwell::Flow::CFG cfg(env, flow_block_pool, env.StartAddress());
         const auto host_info = webgpu_host_info();
         auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info);
 

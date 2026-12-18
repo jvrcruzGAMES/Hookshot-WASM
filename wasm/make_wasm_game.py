@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from wasm import ootw  # noqa: E402
+from wasm import build_wasm, ootw  # noqa: E402
 
 
 def build_romfs_index(romfs_dir: str | Path) -> dict[str, int]:
@@ -40,16 +42,81 @@ def build_romfs_index(romfs_dir: str | Path) -> dict[str, int]:
     return dict(sorted(entries.items()))
 
 
-def _default_jobs() -> int:
-    raw = os.environ.get("HOOKSHOT_JOBS", "").strip()
-    if raw:
-        try:
-            n = int(raw)
-            if n > 0:
-                return n
-        except ValueError:
-            pass
-    return max(1, (os.cpu_count() or 2) - 1)
+def find_image_bin(work_dir: str | Path) -> Path | None:
+    """Locate image.bin produced by lift.py (standalone uses work/sa/image/image.bin)."""
+    root = Path(work_dir)
+    for rel in (Path("sa") / "image" / "image.bin", Path("image") / "image.bin"):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _exefs_fingerprint(exefs_dir: Path) -> str:
+    main_bin = exefs_dir / "main"
+    if not main_bin.is_file():
+        return ""
+    h = hashlib.sha256()
+    with open(main_bin, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return f"{main_bin.stat().st_size}:{h.hexdigest()}"
+
+
+def _lift_outputs_complete(work_dir: Path) -> bool:
+    gen_dir = work_dir / "sa" / "gen"
+    if not gen_dir.is_dir():
+        return False
+    for req in ("a64_fpx.h", "hos_image.c", "nvn2_exports.c"):
+        if not (gen_dir / req).is_file():
+            return False
+    if not any(gen_dir.glob("code_*.c")):
+        return False
+    return find_image_bin(work_dir) is not None
+
+
+def can_reuse_lift(work_dir: str | Path, exefs_dir: str | Path) -> bool:
+    """Return True when sa/gen and image.bin are already lifted for exefs_dir."""
+    work = Path(work_dir)
+    exefs = Path(exefs_dir)
+    if not _lift_outputs_complete(work):
+        return False
+    fp = _exefs_fingerprint(exefs)
+    if not fp:
+        return False
+    stamp = work / "sa" / ".wasm_lift_stamp"
+    if stamp.is_file():
+        return stamp.read_text(encoding="utf-8").strip() == fp
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(fp + "\n", encoding="utf-8")
+    return True
+
+
+def _write_lift_stamp(work_dir: Path, exefs_dir: Path) -> None:
+    fp = _exefs_fingerprint(exefs_dir)
+    if fp:
+        stamp = work_dir / "sa" / ".wasm_lift_stamp"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(fp + "\n", encoding="utf-8")
+
+
+def _terminate_tree(proc: subprocess.Popen[str]) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            proc.terminate()
+    except OSError:
+        pass
 
 
 def _run_step(cmd: list[str], env: dict[str, str]) -> None:
@@ -66,20 +133,31 @@ def _run_step(cmd: list[str], env: dict[str, str]) -> None:
     )
     assert proc.stdout is not None
     tail: list[str] = []
-    for line in proc.stdout:
-        clean = line.rstrip("\r\n")
-        print(clean, flush=True)
-        if clean.strip():
-            tail.append(clean.strip())
-            if len(tail) > 12:
-                tail.pop(0)
-    rc = proc.wait()
+    try:
+        for line in proc.stdout:
+            clean = line.rstrip("\r\n")
+            print(clean, flush=True)
+            if clean.strip():
+                tail.append(clean.strip())
+                if len(tail) > 12:
+                    tail.pop(0)
+        rc = proc.wait()
+    except BaseException:
+        _terminate_tree(proc)
+        raise
     if rc != 0:
         detail = tail[-1] if tail else ""
         msg = f"Step failed with exit code {rc}: {' '.join(cmd)}"
         if detail:
             msg += f" ({detail})"
         raise RuntimeError(msg)
+
+
+def _run_optional_step(cmd: list[str], env: dict[str, str], label: str) -> None:
+    try:
+        _run_step(cmd, env)
+    except Exception as exc:
+        print(f"[warn] {label} skipped: {exc}", flush=True)
 
 
 def main() -> int:
@@ -89,12 +167,16 @@ def main() -> int:
     p.add_argument("--romfs", help="Path to extracted romfs/ folder")
     p.add_argument("--out", default=str(ROOT / "wasm-data" / "dist"))
     p.add_argument("--work", default=str(ROOT / "wasm-data" / "work"))
-    p.add_argument("--ootw", help="Optional output path for LZMA-compressed .ootw bundle")
-    p.add_argument("--include-romfs", action="store_true", help="Include romfs/ tree inside the .ootw bundle")
-    p.add_argument("--lzma-preset", type=int, default=6, help="LZMA compression level 0..9 (default 6)")
+    p.add_argument("--ootw", help="Optional output path for compressed .ootw bundle")
+    p.add_argument("--include-romfs", dest="include_romfs", action="store_true", default=True, help="Include romfs/ tree inside the .ootw bundle (default)")
+    p.add_argument("--no-romfs", dest="include_romfs", action="store_false", help="Exclude romfs/ tree from the .ootw bundle")
+    p.add_argument("--compression", choices=("zstd", "lzma"), default="zstd", help="Archive compression format (default zstd)")
+    p.add_argument("--zstd-level", type=int, default=ootw.DEFAULT_ZSTD_LEVEL, help="Zstandard compression level 1..22 (default 22)")
+    p.add_argument("--lzma-preset", type=int, default=3, help="Legacy LZMA compression level 0..9 (default 3)")
     p.add_argument("--language", default="en-US")
-    p.add_argument("--jobs", type=int, default=_default_jobs())
+    p.add_argument("--jobs", type=int, default=build_wasm.default_wasm_jobs())
     p.add_argument("--memory-mode", choices=("wasm64", "wasm32"), default="wasm64")
+    p.add_argument("--force-lift", action="store_true", help="Re-run AArch64 lifting even when lifted C is cached")
     p.add_argument("--check", action="store_true", help="Verify dump without building")
     a = p.parse_args()
 
@@ -152,10 +234,14 @@ def main() -> int:
         _run_step(dump_cmd, env)
 
         print("@@stage lift Lifting AArch64 code to C", flush=True)
-        _run_step([*py, str(ROOT / "nx2" / "lift.py"), "--standalone", "--write"], env)
+        gen_dir = work_dir / "sa" / "gen"
+        if not a.force_lift and can_reuse_lift(work_dir, exefs_dir):
+            print(f"Reusing existing lifted C in {gen_dir}", flush=True)
+        else:
+            _run_step([*py, str(ROOT / "nx2" / "lift.py"), "--standalone", "--write"], env)
+            _write_lift_stamp(work_dir, exefs_dir)
 
         print("@@stage compile Compiling lifted C + WebGPU renderer to WebAssembly", flush=True)
-        gen_dir = work_dir / "sa" / "gen"
         _run_step(
             [
                 *py,
@@ -175,12 +261,58 @@ def main() -> int:
         )
 
         print("@@stage finish Packaging image.bin and romfs index", flush=True)
-        image_src = work_dir / "image" / "image.bin"
-        if image_src.is_file():
-            shutil.copy2(image_src, out_dir / "image.bin")
+        image_src = find_image_bin(work_dir)
+        if image_src is None:
+            raise RuntimeError(f"Missing lifted image.bin in {work_dir}")
+        shutil.copy2(image_src, out_dir / "image.bin")
         (out_dir / "language.txt").write_text(f"{a.language}\n", encoding="utf-8")
 
         if romfs_dir.is_dir():
+            nx2_dir = ROOT / "nx2"
+            repair = nx2_dir / "repair_dump.py"
+            if repair.is_file():
+                _run_optional_step(
+                    [*py, str(repair), str(romfs_dir), str(out_dir / "mods" / "00-dump-repair")],
+                    env,
+                    "repair_dump",
+                )
+            text_script = nx2_dir / "text_assets.py"
+            if text_script.is_file():
+                _run_optional_step(
+                    [*py, str(text_script), "--romfs", str(romfs_dir), "--out", str(out_dir / "texts")],
+                    env,
+                    "text_assets",
+                )
+            prompt_script = nx2_dir / "prompt_assets.py"
+            if prompt_script.is_file() and importlib.util.find_spec("fontTools") is not None:
+                _run_optional_step(
+                    [*py, str(prompt_script), "--romfs", str(romfs_dir), "--out", str(out_dir / "prompts"), "--incremental"],
+                    env,
+                    "prompt_assets",
+                )
+            tp_script = nx2_dir / "teleport_places.py"
+            if tp_script.is_file():
+                _run_optional_step(
+                    [*py, str(tp_script), "--romfs", str(romfs_dir), "--out", str(out_dir)],
+                    env,
+                    "teleport_places",
+                )
+            wheel_dir = out_dir / "wheel"
+            wheel_assets = nx2_dir / "wheel_assets.py"
+            if wheel_assets.is_file():
+                _run_optional_step(
+                    [*py, str(wheel_assets), "--romfs", str(romfs_dir), "--icons", str(wheel_dir / "icons.bin")],
+                    env,
+                    "wheel_assets",
+                )
+            wheel_names = nx2_dir / "wheel_names.py"
+            if wheel_names.is_file():
+                _run_optional_step(
+                    [*py, str(wheel_names), "--romfs", str(romfs_dir), "--out", str(wheel_dir / "names.bin")],
+                    env,
+                    "wheel_names",
+                )
+
             romfs_link = out_dir / "romfs"
             if not romfs_link.exists():
                 try:
@@ -192,13 +324,23 @@ def main() -> int:
             index = {}
         (out_dir / "romfs_index.json").write_text(json.dumps(index, separators=(",", ":")), encoding="utf-8")
         (out_dir / "build_meta.json").write_text(
-            json.dumps({"memory_mode": a.memory_mode, "language": a.language, "romfs_files": len(index)}),
+            json.dumps(
+                {
+                    "memory_mode": a.memory_mode,
+                    "language": a.language,
+                    "romfs_files": len(index),
+                    "includes_romfs": bool(a.include_romfs and romfs_dir.is_dir()),
+                }
+            ),
             encoding="utf-8",
         )
 
         if a.ootw:
             ootw_path = Path(a.ootw).resolve()
-            print("@@stage pack Compressing .ootw bundle (LZMA)", flush=True)
+            if a.compression == "zstd":
+                print(f"@@stage pack Compressing .ootw bundle (Zstandard level {a.zstd_level})", flush=True)
+            else:
+                print(f"@@stage pack Compressing .ootw bundle (LZMA preset {a.lzma_preset})", flush=True)
             last_pct = [-1]
 
             def _on_pack_progress(frac: float) -> None:
@@ -211,6 +353,9 @@ def main() -> int:
                 out_dir,
                 ootw_path,
                 include_romfs=bool(a.include_romfs),
+                romfs_dir=romfs_dir if romfs_dir.is_dir() else None,
+                compression=a.compression,
+                zstd_level=int(a.zstd_level),
                 lzma_preset=int(a.lzma_preset),
                 on_progress=_on_pack_progress,
             )

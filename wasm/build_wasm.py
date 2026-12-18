@@ -4,18 +4,51 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from wasm import rtgen_wasm  # noqa: E402
+
+WASM_SPLIT_PIECE_KB = 8
+WASM_SPLIT_MIN_KB = 64
+
+LIFTED_SPEED_FLAGS = [
+    "-mllvm",
+    "-rotation-max-header-size=0",
+    "-mllvm",
+    "-capture-tracking-max-uses-to-explore=5000",
+    "-Xclang",
+    "-disable-lifetime-markers",
+]
+
+LIGHT_PASSES = [
+    "ipsccp",
+    "called-value-propagation",
+    "globalopt",
+    "openmp-opt",
+    "deadargelim",
+    "globaldce",
+    "elim-avail-extern",
+    "rpo-function-attrs",
+    "function-attrs",
+    "constmerge",
+    "cg-profile",
+    "rel-lookup-table-converter",
+    "inline",
+    "inliner-ml-advisor-release",
+]
+LIGHT_FLAGS = ["-mllvm", "-opt-disable=" + ",".join(LIGHT_PASSES), "-mllvm", "-opt-bisect-verbose=false"]
 
 HOST_EXCLUDE = {
     "display.c",
@@ -37,6 +70,7 @@ HOST_EXCLUDE = {
     "hos_relaunch.c",
     "fullscreen_monitor.c",
     "audio_output_devices.c",
+    "nn_video.c",
 }
 
 
@@ -89,6 +123,39 @@ def _emscripten_env() -> dict[str, str]:
     return env
 
 
+def light_flags_work(compiler: str, env: dict[str, str] | None = None) -> bool:
+    """Return True if the Emscripten clang supports -mllvm -opt-disable module pass pruning."""
+    try:
+        res = subprocess.run(
+            [compiler, "-x", "c", "-O1", "-Wno-everything", "-S", "-o", "-", "-", *LIGHT_FLAGS],
+            input="int f(int x) { return x + 1; }\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def wasm_lifted_flags(
+    base_c_flags: list[str],
+    *,
+    use_light_passes: bool = True,
+    use_split_giants: bool = True,
+) -> list[str]:
+    """Return lifted-C compiler flags tuned to avoid superlinear LLVM WebAssembly passes."""
+    flags = [*base_c_flags, "-Wno-everything", *LIFTED_SPEED_FLAGS]
+    if use_light_passes:
+        flags.extend(LIGHT_FLAGS)
+    if use_split_giants:
+        flags.append(f"-DHOOKSHOT_WASM_SPLIT={WASM_SPLIT_PIECE_KB}_{WASM_SPLIT_MIN_KB}_t")
+    return flags
+
+
 def wasm_compile_flags(memory_mode: str = "wasm64", is_cpp: bool = False) -> list[str]:
     """Return Emscripten compiler flags for C/C++ Hookshot WASM targets."""
     mode = memory_mode.strip().lower()
@@ -108,7 +175,7 @@ def wasm_compile_flags(memory_mode: str = "wasm64", is_cpp: bool = False) -> lis
     if mode == "wasm64":
         flags.append("-sMEMORY64=1")
     if is_cpp:
-        flags.append("-std=c++20")
+        flags.extend(["-std=c++20", "-fwasm-exceptions"])
     return flags
 
 
@@ -116,7 +183,9 @@ def wasm_link_flags(memory_mode: str = "wasm64", js_lib: str | Path | None = Non
     """Return Emscripten linker flags for hookshot.js + hookshot.wasm."""
     mode = memory_mode.strip().lower()
     flags = [
+        "-O0",  # Skip whole-program Binaryen wasm-opt while keeping per-object -O1/-O2 codegen
         "-pthread",
+        "-fwasm-exceptions",
         "-sSUPPORT_LONGJMP=wasm",
         "--use-port=emdawnwebgpu",
         "-sSHARED_MEMORY=1",
@@ -175,6 +244,9 @@ def collect_wasm_sources(repo_root: Path, gen_dir: Path, rt_dir: Path) -> dict[s
     for top_cpp in sorted(suyu_sr.glob("*.cpp")):
         suyu_srcs.append(top_cpp)
 
+    suyu_exclude = {"attribute.cpp", "flow_test.cpp"}
+    suyu_srcs = [p for p in suyu_srcs if p.name not in suyu_exclude]
+
     return {
         "lifted": lifted,
         "rt": rt_srcs,
@@ -188,7 +260,103 @@ def collect_wasm_sources(repo_root: Path, gen_dir: Path, rt_dir: Path) -> dict[s
     }
 
 
-def _obj_key(src: Path, flags: list[str]) -> str:
+def _detect_ram_gb() -> float | None:
+    if os.name == "nt":
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = MemoryStatusEx()
+        st.dwLength = ctypes.sizeof(MemoryStatusEx)
+        try:
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return st.ullTotalPhys / float(1 << 30)
+        except (AttributeError, OSError):
+            return None
+        return None
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return (pages * page_size) / float(1 << 30)
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def default_wasm_jobs(
+    environ: Mapping[str, str] | None = None,
+    cpu_count: int | None = None,
+    total_ram_gb: float | None = None,
+) -> int:
+    """Choose parallel Emscripten worker count bounded by CPU and available RAM (~3.5 GB/worker)."""
+    env = os.environ if environ is None else environ
+    raw_jobs = (env.get("HOOKSHOT_JOBS") or "").strip()
+    if raw_jobs:
+        try:
+            n = int(raw_jobs)
+            if n > 0:
+                return n
+        except ValueError:
+            pass
+
+    cpus = cpu_count if (cpu_count is not None and cpu_count > 0) else (os.cpu_count() or 2)
+    cpu_cap = max(1, cpus - 1)
+
+    ram_gb: float | None = total_ram_gb
+    raw_mem = (env.get("HOOKSHOT_MEM_LIMIT_GB") or "").strip()
+    if raw_mem:
+        try:
+            mem_val = float(raw_mem)
+            if mem_val > 0:
+                ram_gb = mem_val
+        except ValueError:
+            pass
+    if ram_gb is None:
+        ram_gb = _detect_ram_gb()
+    if ram_gb is not None and ram_gb > 0:
+        return max(1, min(cpu_cap, int(ram_gb // 2.0) or 1))
+    return cpu_cap
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[str]] = set()
+
+
+def _terminate_proc_tree(proc: subprocess.Popen[str]) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def terminate_active_builds() -> None:
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _terminate_proc_tree(proc)
+
+
+def _legacy_mtime_key(src: Path, flags: list[str]) -> str:
     st = src.stat()
     h = hashlib.sha1(usedforsecurity=False)
     h.update(f"{src}|{st.st_size}|{st.st_mtime_ns}|".encode("utf-8"))
@@ -196,20 +364,85 @@ def _obj_key(src: Path, flags: list[str]) -> str:
     return h.hexdigest()[:16]
 
 
-def _compile_one(compiler: str, src: Path, obj: Path, flags: list[str], env: dict[str, str] | None = None) -> tuple[Path, float]:
+def _obj_key(src: Path, flags: list[str]) -> str:
+    h = hashlib.sha1(usedforsecurity=False)
+    h.update(src.read_bytes())
+    h.update(b"\0")
+    h.update("\0".join(flags).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _prepare_split_source(src: Path, obj: Path) -> Path | None:
+    nx2_dir = str(ROOT / "nx2")
+    if nx2_dir not in sys.path:
+        sys.path.insert(0, nx2_dir)
+    import split_giants
+
+    text = src.read_text(encoding="utf-8")
+    out_text, stats = split_giants.split_text(
+        text,
+        piece_kb=WASM_SPLIT_PIECE_KB,
+        min_kb=WASM_SPLIT_MIN_KB,
+        direct=False,
+    )
+    if not stats["functions_split"]:
+        return None
+    split_path = obj.with_suffix(".split.c")
+    split_path.write_text(out_text, encoding="utf-8")
+    return split_path
+
+
+def _compile_one(
+    compiler: str,
+    src: Path,
+    obj: Path,
+    flags: list[str],
+    env: dict[str, str] | None = None,
+    split_lifted: bool = False,
+) -> tuple[Path, float]:
     import time
 
     t0 = time.monotonic()
     obj.parent.mkdir(parents=True, exist_ok=True)
     key_file = Path(str(obj) + ".key")
-    key = _obj_key(src, flags)
-    if obj.is_file() and key_file.is_file() and key_file.read_text(encoding="utf-8") == key:
-        return (src, 0.0)
-    cmd = [compiler, *flags, "-c", str(src), "-o", str(obj)]
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"Compile failed for {src}:\n{res.stdout}\n{res.stderr}")
-    key_file.write_text(key, encoding="utf-8")
+    content_key = _obj_key(src, flags)
+    if obj.is_file() and key_file.is_file():
+        cached = key_file.read_text(encoding="utf-8").strip()
+        if cached == content_key:
+            return (src, 0.0)
+        if cached == _legacy_mtime_key(src, flags):
+            key_file.write_text(content_key, encoding="utf-8")
+            return (src, 0.0)
+
+    compile_src = src
+    split_temp: Path | None = None
+    try:
+        if split_lifted:
+            split_temp = _prepare_split_source(src, obj)
+            if split_temp is not None:
+                compile_src = split_temp
+
+        cmd = [compiler, *flags, "-c", str(compile_src), "-o", str(obj)]
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCS.add(proc)
+        try:
+            stdout, stderr = proc.communicate()
+        except BaseException:
+            _terminate_proc_tree(proc)
+            raise
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_PROCS.discard(proc)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Compile failed for {src}:\n{stdout}\n{stderr}")
+    finally:
+        if split_temp is not None:
+            try:
+                split_temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    key_file.write_text(content_key, encoding="utf-8")
     return (src, time.monotonic() - t0)
 
 
@@ -262,12 +495,17 @@ def build_wasm(
         f"-I{ROOT / 'gpu' / 'vk'}",
         f"-I{vk_compat}",
     ]
-    lifted_flags = common_c + ["-Wno-everything"]
+    use_light = light_flags_work(emcc, em_env)
+    lifted_flags = wasm_lifted_flags(common_c, use_light_passes=use_light, use_split_giants=True)
+    rt_flags = [*common_c, "-Wno-everything", *LIFTED_SPEED_FLAGS]
     host_flags = common_c + [
         "-O2",
+        f"-I{ROOT / 'host'}",
         f"-I{opus_inc / 'include'}",
         f"-I{zstd_inc}",
         f"-I{ROOT / 'native' / 'include'}",
+        "-include",
+        str(wasm_host / "wasm_compat.h"),
         "-Wno-unused-parameter",
     ]
     opus_flags = common_c + [
@@ -292,8 +530,13 @@ def build_wasm(
         "-O2",
         "-g0",
         "-DNDEBUG",
+        "-DA64_NOESC=",
         f"-I{wasm_host}",
+        f"-I{ROOT / 'host'}",
         f"-I{rt_dir}",
+        f"-I{kit_rt}",
+        f"-I{nx2_rt}",
+        f"-I{gen_dir}",
         f"-I{ROOT / 'gpu' / 'render'}",
         f"-I{ROOT / 'gpu' / 'vk'}",
         f"-I{vk_compat}",
@@ -301,39 +544,48 @@ def build_wasm(
         f"-I{suyu_root}",
         f"-I{eden_root}",
         f"-I{ROOT / 'native' / 'include'}",
+        "-include",
+        str(wasm_host / "wasm_compat.h"),
         "-Wno-unused-parameter",
         "-Wno-sign-compare",
     ]
 
-    tasks: list[tuple[str, Path, Path, list[str]]] = []
+    tasks: list[tuple[str, Path, Path, list[str], bool]] = []
     group_map = [
-        ("lifted", emcc, lifted_flags),
-        ("rt", emcc, lifted_flags),
-        ("host", emcc, host_flags),
-        ("web_host", emcc, host_flags),
-        ("opus", emcc, opus_flags),
-        ("zstd", emcc, zstd_flags),
-        ("native", emxx, cpp_base),
-        ("suyu", emxx, cpp_base + ["-Wno-everything"]),
-        ("wgpu", emxx, cpp_base),
+        ("lifted", emcc, lifted_flags, True),
+        ("rt", emcc, rt_flags, False),
+        ("host", emcc, host_flags, False),
+        ("web_host", emcc, host_flags, False),
+        ("opus", emcc, opus_flags, False),
+        ("zstd", emcc, zstd_flags, False),
+        ("native", emxx, cpp_base, False),
+        ("suyu", emxx, cpp_base + ["-Wno-everything"], False),
+        ("wgpu", emxx, cpp_base, False),
     ]
     objs: list[Path] = []
-    for group, compiler, cflags in group_map:
+    for group, compiler, cflags, split_flag in group_map:
         for src in sources[group]:
             rel_hash = hashlib.sha1(str(src).encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
             obj = obj_dir / f"{group}_{src.stem}_{rel_hash}.o"
             objs.append(obj)
-            tasks.append((compiler, src, obj, cflags))
+            tasks.append((compiler, src, obj, cflags, split_flag))
+
+    # Schedule largest translation units first to avoid a single-core tail at the end
+    tasks.sort(key=lambda t: t[1].stat().st_size if t[1].is_file() else 0, reverse=True)
 
     print(f"@@plan {len(tasks)} {len(tasks)}", flush=True)
     done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futs = [pool.submit(_compile_one, c, s, o, f, em_env) for c, s, o, f in tasks]
-        for fut in concurrent.futures.as_completed(futs):
-            src, secs = fut.result()
-            done += 1
-            print(f"@@file {src.name} {secs:.2f} {'cached' if secs == 0 else 'new'}", flush=True)
-            print(f"@@progress {done / max(1, len(tasks)):.3f}", flush=True)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            futs = [pool.submit(_compile_one, c, s, o, f, em_env, spl) for c, s, o, f, spl in tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                src, secs = fut.result()
+                done += 1
+                print(f"@@file {src.name} {secs:.2f} {'cached' if secs == 0 else 'new'}", flush=True)
+                print(f"@@progress {done / max(1, len(tasks)):.3f}", flush=True)
+    except BaseException:
+        terminate_active_builds()
+        raise
 
     out_js = out_dir / "hookshot.js"
     rsp = obj_dir / "objs.rsp"
@@ -357,7 +609,7 @@ def main() -> int:
     p.add_argument("--out", required=True, help="Output directory for hookshot.js + hookshot.wasm")
     p.add_argument("--work", required=True, help="Build work/object cache directory")
     p.add_argument("--memory-mode", choices=("wasm64", "wasm32"), default="wasm64")
-    p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    p.add_argument("--jobs", type=int, default=default_wasm_jobs())
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     out = build_wasm(Path(a.gen), Path(a.out), Path(a.work), a.memory_mode, a.jobs, a.dry_run)

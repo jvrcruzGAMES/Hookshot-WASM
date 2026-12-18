@@ -18,7 +18,16 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from server.build_manager import WasmBuildManager, discover_dump, resolve_romfs_file  # noqa: E402
+from server.build_manager import (  # noqa: E402
+    ChunkOffsetError,
+    ChunkedUploadStore,
+    UploadError,
+    UploadNotFoundError,
+    UploadTooLargeError,
+    WasmBuildManager,
+    discover_dump,
+    resolve_romfs_file,
+)
 from server.config import ServerConfig  # noqa: E402
 
 mimetypes.add_type("application/wasm", ".wasm")
@@ -39,6 +48,7 @@ ALLOWED_WASM_ARTIFACTS = {
     "romfs_index.json": "application/json",
     "build_meta.json": "application/json",
     "language.txt": "text/plain; charset=utf-8",
+    "teleport_places.bin": "application/octet-stream",
 }
 
 
@@ -77,6 +87,17 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
             ws_clients.discard(ws)
 
     manager = WasmBuildManager(cfg, on_event=broadcast)
+    upload_store = ChunkedUploadStore(cfg.work_dir)
+
+    def _compact_install_result(res: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "file_count": res.get("file_count", len(res.get("files", ()))),
+            "extracted_bytes": res.get("extracted_bytes", 0),
+            "includes_romfs": bool(res.get("includes_romfs")),
+            "compression": res.get("compression", ""),
+            "meta": res.get("meta", {}),
+        }
 
     @web.middleware
     async def coop_coep_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
@@ -210,13 +231,148 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
 
             safe_name = os.path.basename(raw_name.replace("\\", "/")).strip() or "bundle.ootw"
             res = await manager.install_ootw(tmp_path, filename=safe_name)
-            return web.json_response(res, status=200 if res.get("ok") else 400)
+            if res.get("ok"):
+                return web.json_response(_compact_install_result(res), status=200)
+            return web.json_response(res, status=400)
         finally:
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
             except OSError:
                 pass
+
+    async def handle_bundle_upload_init(request: web.Request) -> web.Response:
+        if manager.is_build_running() or manager.is_installing():
+            return web.json_response(
+                {"ok": False, "error": "Another build or bundle installation is already running"},
+                status=409,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400)
+
+        filename = str(body.get("filename") or "bundle.ootw")
+        try:
+            total_size = int(body.get("total_size", 0))
+            chunk_size = int(body["chunk_size"]) if body.get("chunk_size") is not None else None
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "Invalid total_size or chunk_size"}, status=400)
+
+        max_bytes = cfg.max_upload_mb * 1024 * 1024 if cfg.max_upload_mb > 0 else 0
+        try:
+            session = upload_store.init_upload(filename, total_size, chunk_size=chunk_size, max_bytes=max_bytes)
+        except UploadTooLargeError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=413)
+        except UploadError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, **session}, status=200)
+
+    async def handle_bundle_upload_chunk(request: web.Request) -> web.Response:
+        upload_id = request.match_info.get("upload_id", "")
+        raw_offset = request.query.get("offset")
+        if raw_offset is None:
+            raw_offset = request.headers.get("X-Upload-Offset", "0")
+        try:
+            offset = int(raw_offset)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "Invalid chunk offset"}, status=400)
+
+        try:
+            meta, part_path = upload_store.begin_chunk(upload_id, offset)
+        except UploadNotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except ChunkOffsetError as exc:
+            return web.json_response(
+                {"ok": False, "error": str(exc), "expected_offset": exc.expected_offset},
+                status=409,
+            )
+        except UploadError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        total_size = int(meta["total_size"])
+        max_bytes = cfg.max_upload_mb * 1024 * 1024 if cfg.max_upload_mb > 0 else 0
+        written = 0
+        with open(part_path, "r+b") as out_f:
+            out_f.seek(offset)
+            async for chunk in request.content.iter_chunked(1024 * 1024):
+                if not chunk:
+                    continue
+                new_end = offset + written + len(chunk)
+                if new_end > total_size:
+                    return web.json_response(
+                        {"ok": False, "error": f"Chunk exceeds declared total_size ({new_end} > {total_size})"},
+                        status=400,
+                    )
+                if max_bytes and new_end > max_bytes:
+                    return web.json_response(
+                        {"ok": False, "error": f"Upload exceeds {cfg.max_upload_mb} MB limit"},
+                        status=413,
+                    )
+                out_f.write(chunk)
+                written += len(chunk)
+            out_f.truncate(offset + written)
+
+        updated = upload_store.finish_chunk(upload_id, meta, offset + written)
+        return web.json_response({"ok": True, **updated}, status=200)
+
+    async def handle_bundle_upload_complete(request: web.Request) -> web.Response:
+        if manager.is_build_running() or manager.is_installing():
+            return web.json_response(
+                {"ok": False, "error": "Another build or bundle installation is already running"},
+                status=409,
+            )
+        upload_id = request.match_info.get("upload_id", "")
+        try:
+            part_path, filename = upload_store.complete_upload(upload_id)
+        except UploadNotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except UploadError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        try:
+            res = await manager.install_ootw(part_path, filename=filename)
+            if res.get("ok"):
+                return web.json_response(_compact_install_result(res), status=200)
+            return web.json_response(res, status=400)
+        finally:
+            upload_store.cleanup(upload_id)
+
+    async def handle_bundle_upload_cancel(request: web.Request) -> web.Response:
+        upload_id = request.match_info.get("upload_id", "")
+        cancelled = upload_store.cleanup(upload_id)
+        return web.json_response({"ok": True, "cancelled": cancelled}, status=200)
+
+    async def handle_bundle_local(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "files": manager.list_local_ootw(),
+                "search_dirs": manager.local_ootw_search_dirs(),
+            },
+            status=200,
+        )
+
+    async def handle_bundle_import(request: web.Request) -> web.Response:
+        if manager.is_build_running() or manager.is_installing():
+            return web.json_response(
+                {"ok": False, "error": "Another build or bundle installation is already running"},
+                status=409,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400)
+
+        raw_path = str(body.get("path") or "")
+        res = await manager.import_local_ootw(raw_path)
+        if res.get("ok"):
+            return web.json_response(_compact_install_result(res), status=200)
+        return web.json_response(res, status=400)
 
     async def handle_wasm_asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info.get("name", "")
@@ -284,6 +440,13 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
     app.router.add_post("/api/build/start", handle_build_start)
     app.router.add_post("/api/build/cancel", handle_build_cancel)
     app.router.add_post("/api/bundle/upload", handle_bundle_upload)
+    app.router.add_post("/api/bundle/upload/init", handle_bundle_upload_init)
+    app.router.add_put("/api/bundle/upload/{upload_id}", handle_bundle_upload_chunk)
+    app.router.add_post("/api/bundle/upload/{upload_id}", handle_bundle_upload_chunk)
+    app.router.add_post("/api/bundle/upload/{upload_id}/complete", handle_bundle_upload_complete)
+    app.router.add_delete("/api/bundle/upload/{upload_id}", handle_bundle_upload_cancel)
+    app.router.add_get("/api/bundle/local", handle_bundle_local)
+    app.router.add_post("/api/bundle/import", handle_bundle_import)
     app.router.add_get("/wasm/{name}", handle_wasm_asset)
     app.router.add_get("/romfs/{relpath:.*}", handle_romfs_file)
     app.router.add_get("/ws", handle_ws)

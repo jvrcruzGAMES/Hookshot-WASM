@@ -2,7 +2,7 @@
    - Read-only romfs paths read exact byte ranges from HTTP/OPFS via romfs_index.json.
    - Writable user/save/cache/temp paths use Emscripten POSIX storage backed by IDBFS. */
 #include <windows.h>
-#include "../host/hos.h"
+#include "hos.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

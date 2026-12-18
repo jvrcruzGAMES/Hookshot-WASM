@@ -517,6 +517,9 @@
     if ($("btn-ootw-upload") && !ootwUploading) {
       $("btn-ootw-upload").disabled = !selectedOotwFile || building;
     }
+    if ($("btn-ootw-import") && !ootwUploading && !ootwImporting) {
+      $("btn-ootw-import").disabled = building;
+    }
   }
 
   function updateBuildUI(build) {
@@ -585,6 +588,7 @@
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
     if (tabName === "logs") refreshLogs();
     if (tabName === "saves") listBrowserSaves();
+    if (tabName === "build") refreshLocalOotw();
   }
 
   $("btn-launch-wasm").onclick = launchWasm;
@@ -636,9 +640,14 @@
     tab.onclick = () => activateTab(tab.dataset.tab);
   });
 
-  // ---- Precompiled .ootw LZMA Bundle Upload ----
+  // ---- Precompiled .ootw Zstandard Bundle Chunked Upload & Local Import ----
+  const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
   let selectedOotwFile = null;
   let ootwUploading = false;
+  let ootwImporting = false;
+  let activeUploadId = null;
+  let activeChunkXhr = null;
+  let uploadCancelled = false;
   const ootwDropzone = $("ootw-dropzone");
   const ootwFileInput = $("ootw-file-input");
 
@@ -646,13 +655,13 @@
     selectedOotwFile = file || null;
     if (selectedOotwFile) {
       $("ootw-file-meta").textContent = `${selectedOotwFile.name} (${fmtBytes(selectedOotwFile.size)})`;
-      $("ootw-status-text").textContent = "Ready to upload and verify";
+      $("ootw-status-text").textContent = "Ready for chunked upload and verification";
     } else {
       $("ootw-file-meta").textContent = "No archive selected";
       $("ootw-status-text").textContent = "Waiting for .ootw archive";
     }
     const building = lastStatus && lastStatus.build && lastStatus.build.status === "running";
-    $("btn-ootw-upload").disabled = !selectedOotwFile || ootwUploading || building;
+    $("btn-ootw-upload").disabled = !selectedOotwFile || ootwUploading || ootwImporting || building;
   }
 
   ootwFileInput.addEventListener("change", (e) => {
@@ -671,64 +680,250 @@
     if (file) setOotwFile(file);
   });
 
+  function sendUploadChunk(uploadId, offset, blob, onByteProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeChunkXhr = xhr;
+      xhr.open("PUT", `/api/bundle/upload/${encodeURIComponent(uploadId)}?offset=${offset}`);
+      if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-Upload-Offset", String(offset));
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onByteProgress) onByteProgress(ev.loaded);
+      };
+      xhr.onload = () => {
+        activeChunkXhr = null;
+        if (xhr.status === 401) {
+          authModal.classList.remove("hidden");
+          const err = new Error("Unauthorized");
+          err.fatal = true;
+          reject(err);
+          return;
+        }
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+        if (xhr.status === 409 && typeof data.expected_offset === "number") {
+          const err = new Error(data.error || "Chunk offset mismatch");
+          err.expectedOffset = data.expected_offset;
+          reject(err);
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+          resolve(data);
+        } else {
+          const err = new Error(data.error || `Chunk upload failed (HTTP ${xhr.status})`);
+          if (xhr.status === 400 || xhr.status === 404 || xhr.status === 413) err.fatal = true;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => {
+        activeChunkXhr = null;
+        reject(new Error("Network error uploading chunk"));
+      };
+      xhr.onabort = () => {
+        activeChunkXhr = null;
+        const err = new Error("Upload cancelled");
+        err.cancelled = true;
+        reject(err);
+      };
+      xhr.send(blob);
+    });
+  }
+
+  $("btn-ootw-cancel").onclick = async () => {
+    if (!ootwUploading) return;
+    uploadCancelled = true;
+    $("btn-ootw-cancel").disabled = true;
+    $("ootw-status-text").textContent = "Cancelling upload...";
+    if (activeChunkXhr) activeChunkXhr.abort();
+    if (activeUploadId) {
+      const idToDelete = activeUploadId;
+      activeUploadId = null;
+      try { await apiFetch(`/api/bundle/upload/${encodeURIComponent(idToDelete)}`, { method: "DELETE" }); } catch {}
+    }
+  };
+
   $("btn-ootw-upload").onclick = async () => {
-    if (!selectedOotwFile || ootwUploading) return;
+    if (!selectedOotwFile || ootwUploading || ootwImporting) return;
     ootwUploading = true;
+    uploadCancelled = false;
+    activeUploadId = null;
     $("btn-ootw-upload").disabled = true;
+    $("btn-ootw-import").disabled = true;
+    $("btn-ootw-cancel").disabled = false;
     $("ootw-progress-bar").style.width = "0%";
-    $("ootw-status-text").textContent = `Uploading ${selectedOotwFile.name}...`;
+    $("ootw-status-text").textContent = `Initializing chunked upload for ${selectedOotwFile.name}...`;
 
     try {
-      const result = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", "/api/bundle/upload");
-        if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
-        xhr.setRequestHeader("X-Filename", selectedOotwFile.name || "bundle.ootw");
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-
-        xhr.upload.onprogress = (ev) => {
-          if (!ev.lengthComputable || ev.total <= 0) return;
-          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-          $("ootw-progress-bar").style.width = `${pct}%`;
-          if (ev.loaded >= ev.total) {
-            $("ootw-status-text").textContent = "Decompressing LZMA archive and verifying SHA-256 checksums on server...";
-          } else {
-            $("ootw-status-text").textContent = `Uploading ${pct}% (${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)})`;
-          }
-        };
-
-        xhr.onload = () => {
-          if (xhr.status === 401) {
-            authModal.classList.remove("hidden");
-            reject(new Error("Unauthorized"));
-            return;
-          }
-          let data = {};
-          try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
-          if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
-            resolve(data);
-          } else {
-            reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("Network error during .ootw upload"));
-        xhr.send(selectedOotwFile);
+      const initRes = await apiFetch("/api/bundle/upload/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: selectedOotwFile.name || "bundle.ootw",
+          total_size: selectedOotwFile.size,
+          chunk_size: UPLOAD_CHUNK_BYTES,
+        }),
       });
+      const initData = await initRes.json();
+      if (!initRes.ok || !initData.ok) {
+        throw new Error(initData.error || `Failed to start upload (HTTP ${initRes.status})`);
+      }
 
+      activeUploadId = initData.upload_id;
+      const chunkSize = initData.chunk_size || UPLOAD_CHUNK_BYTES;
+      const totalSize = selectedOotwFile.size;
+      const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
+      let offset = 0;
+      const startedMs = performance.now();
+
+      while (offset < totalSize) {
+        if (uploadCancelled) throw new Error("Upload cancelled");
+        const end = Math.min(totalSize, offset + chunkSize);
+        const blob = selectedOotwFile.slice(offset, end);
+        const chunkIdx = Math.floor(offset / chunkSize) + 1;
+
+        let attempts = 0;
+        while (true) {
+          if (uploadCancelled) throw new Error("Upload cancelled");
+          try {
+            await sendUploadChunk(activeUploadId, offset, blob, (loadedInChunk) => {
+              const totalSent = Math.min(totalSize, offset + loadedInChunk);
+              const pct = Math.min(100, Math.round((totalSent / totalSize) * 100));
+              const elapsedSec = Math.max(0.25, (performance.now() - startedMs) / 1000);
+              const mbps = (totalSent / (1024 * 1024) / elapsedSec).toFixed(1);
+              $("ootw-progress-bar").style.width = `${pct}%`;
+              $("ootw-status-text").textContent =
+                `Uploading chunk ${chunkIdx}/${totalChunks} — ${pct}% (${fmtBytes(totalSent)} / ${fmtBytes(totalSize)}, ${mbps} MB/s)`;
+            });
+            offset = end;
+            break;
+          } catch (chunkErr) {
+            if (chunkErr.cancelled || uploadCancelled) throw new Error("Upload cancelled");
+            if (typeof chunkErr.expectedOffset === "number" && attempts < 3) {
+              offset = chunkErr.expectedOffset;
+              attempts++;
+              break;
+            }
+            if (chunkErr.fatal || attempts >= 3) throw chunkErr;
+            attempts++;
+            $("ootw-status-text").textContent =
+              `Chunk ${chunkIdx}/${totalChunks} interrupted (${chunkErr.message}); retrying (${attempts}/3)...`;
+            await new Promise((r) => setTimeout(r, 800 * attempts));
+          }
+        }
+      }
+
+      $("btn-ootw-cancel").disabled = true;
       $("ootw-progress-bar").style.width = "100%";
+      $("ootw-status-text").textContent = "Decompressing .ootw archive and verifying SHA-256 checksums on server...";
+
+      const compRes = await apiFetch(`/api/bundle/upload/${encodeURIComponent(activeUploadId)}/complete`, {
+        method: "POST",
+      });
+      const result = await compRes.json();
+      activeUploadId = null;
+      if (!compRes.ok || !result.ok) {
+        throw new Error(result.error || `Install failed (HTTP ${compRes.status})`);
+      }
+
+      const installedCount = result.file_count ?? (result.files ? result.files.length : 0);
       $("ootw-status-text").textContent =
-        `Installed ${result.files ? result.files.length : 0} file(s) from .ootw bundle` +
+        `Installed ${installedCount} file(s) from .ootw bundle` +
         (result.includes_romfs ? " (including RomFS)" : "") +
         ". Refreshing status...";
       const res = await apiFetch("/api/status");
       updateStatusUI(await res.json());
       refreshLogs();
     } catch (err) {
-      $("ootw-status-text").textContent = `Upload failed: ${err.message || err}`;
+      if (activeUploadId) {
+        const cleanupId = activeUploadId;
+        activeUploadId = null;
+        try { await apiFetch(`/api/bundle/upload/${encodeURIComponent(cleanupId)}`, { method: "DELETE" }); } catch {}
+      }
+      $("ootw-status-text").textContent = uploadCancelled ? "Upload cancelled" : `Upload failed: ${err.message || err}`;
     } finally {
       ootwUploading = false;
+      activeChunkXhr = null;
+      $("btn-ootw-cancel").disabled = true;
       const building = lastStatus && lastStatus.build && lastStatus.build.status === "running";
-      $("btn-ootw-upload").disabled = !selectedOotwFile || building;
+      $("btn-ootw-upload").disabled = !selectedOotwFile || ootwImporting || building;
+      $("btn-ootw-import").disabled = ootwImporting || building;
+    }
+  };
+
+  async function refreshLocalOotw() {
+    const sel = $("ootw-local-select");
+    if (!sel) return;
+    try {
+      const res = await apiFetch("/api/bundle/local");
+      const data = await res.json();
+      const files = data.files || [];
+      sel.innerHTML = "";
+      if (!files.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = `No .ootw found in ${(data.search_dirs || []).join(", ")}`;
+        sel.appendChild(opt);
+        return;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = `Select detected .ootw (${files.length} found)...`;
+      sel.appendChild(placeholder);
+      for (const f of files) {
+        const opt = document.createElement("option");
+        opt.value = f.path;
+        opt.textContent = `${f.name} (${fmtBytes(f.size)}) — ${f.path}`;
+        sel.appendChild(opt);
+      }
+    } catch {
+      sel.innerHTML = '<option value="">Could not scan server folders</option>';
+    }
+  }
+
+  $("ootw-local-select").onchange = () => {
+    const v = $("ootw-local-select").value;
+    if (v) $("ootw-local-path").value = v;
+  };
+  $("btn-ootw-local-refresh").onclick = refreshLocalOotw;
+
+  $("btn-ootw-import").onclick = async () => {
+    if (ootwImporting || ootwUploading) return;
+    const rawPath = $("ootw-local-path").value.trim();
+    if (!rawPath) {
+      $("ootw-import-status").textContent = "Enter a .ootw path on the server or pick a detected bundle.";
+      return;
+    }
+    ootwImporting = true;
+    $("btn-ootw-import").disabled = true;
+    $("btn-ootw-upload").disabled = true;
+    $("ootw-import-status").textContent = `Decompressing and verifying ${rawPath} on server...`;
+    try {
+      const res = await apiFetch("/api/bundle/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: rawPath }),
+      });
+      const result = await res.json();
+      if (!res.ok || !result.ok) {
+        throw new Error(result.error || `Import failed (HTTP ${res.status})`);
+      }
+      const installedCount = result.file_count ?? (result.files ? result.files.length : 0);
+      $("ootw-import-status").textContent =
+        `Imported ${installedCount} file(s)` +
+        (result.includes_romfs ? " (including RomFS)" : "") +
+        ". Refreshing status...";
+      const stRes = await apiFetch("/api/status");
+      updateStatusUI(await stRes.json());
+      refreshLogs();
+    } catch (err) {
+      $("ootw-import-status").textContent = `Import failed: ${err.message || err}`;
+    } finally {
+      ootwImporting = false;
+      const building = lastStatus && lastStatus.build && lastStatus.build.status === "running";
+      $("btn-ootw-import").disabled = building;
+      $("btn-ootw-upload").disabled = !selectedOotwFile || ootwUploading || building;
     }
   };
 
@@ -834,6 +1029,7 @@
       const st = await res.json();
       updateStatusUI(st);
       connectWS();
+      refreshLocalOotw();
     } catch {}
   }
 
