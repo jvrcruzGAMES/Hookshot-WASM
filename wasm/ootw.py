@@ -1,7 +1,7 @@
 """Pack and unpack Zstandard/LZMA-compressed Hookshot WebAssembly bundles (.ootw).
 
 Archive format (.ootw):
-  - Zstandard-compressed TAR stream (default, compression level 22) or legacy XZ/LZMA2 TAR stream.
+  - Zstandard-compressed TAR stream (default, compression level 19) or legacy XZ/LZMA2 TAR stream.
   - First member: manifest.json (JSON metadata + SHA-256 digests).
   - Top-level runtime files: hookshot.js, hookshot.wasm, image.bin,
     and optional hookshot.worker.js, romfs_index.json, build_meta.json,
@@ -9,7 +9,7 @@ Archive format (.ootw):
   - Data directories: romfs/ (included by default) and optional texts/, prompts/, wheel/, mods/.
 
 CLI usage:
-    python -I wasm/ootw.py pack --dist <dir> --out <bundle.ootw> [--no-romfs] [--level 22]
+    python -I wasm/ootw.py pack --dist <dir> --out <bundle.ootw> [--no-romfs] [--level 19]
     python -I wasm/ootw.py unpack --bundle <bundle.ootw> --dist <dir>
     python -I wasm/ootw.py inspect --bundle <bundle.ootw>
 """
@@ -53,7 +53,7 @@ _ZSTD_ERRORS: tuple[type[BaseException], ...] = tuple(
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 XZ_MAGIC = b"\xfd7zXZ\x00"
-DEFAULT_ZSTD_LEVEL = 22
+DEFAULT_ZSTD_LEVEL = 19
 
 REQUIRED_FILES = ("hookshot.js", "hookshot.wasm", "image.bin")
 DATA_TOP_FILES = ("romfs_index.json", "teleport_places.bin")

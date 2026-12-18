@@ -8,6 +8,7 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -447,6 +448,17 @@ def _compile_one(
     return (src, time.monotonic() - t0)
 
 
+def patch_wasm64_js(out_js: Path, memory_mode: str = "wasm64") -> int:
+    """Fix emdawnwebgpu importJs* default parentPtr = 0 -> 0n for wasm64 BigInt pointer exports."""
+    if memory_mode.strip().lower() != "wasm64" or not out_js.is_file():
+        return 0
+    text = out_js.read_text(encoding="utf-8")
+    patched, count = re.subn(r"\bparentPtr\s*=\s*0\)", "parentPtr = 0n)", text)
+    if count:
+        out_js.write_text(patched, encoding="utf-8")
+    return count
+
+
 def build_wasm(
     gen_dir: Path,
     out_dir: Path,
@@ -601,6 +613,7 @@ def build_wasm(
     res = subprocess.run(link_cmd, env=em_env, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"Emscripten link failed:\n{res.stdout}\n{res.stderr}")
+    patch_wasm64_js(out_js, memory_mode)
     return out_js
 
 

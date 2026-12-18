@@ -1105,7 +1105,7 @@ public partial class MainWindow : Window
                 "--work", Storage.Work,
                 "--ootw", ootwPath,
                 IsWasmCompiledOnly ? "--compiled-only" : "--include-romfs",
-                "--zstd-level", "22",
+                "--zstd-level", "19",
                 "--language", lang.Code,
                 "--memory-mode", SelectedWasmMemory,
             });
@@ -1223,7 +1223,7 @@ public partial class MainWindow : Window
         ("lift", "Translate the game to PC code"),
         ("compile", "Compile to WebAssembly (Emscripten)"),
         ("finish", "Package image.bin and metadata"),
-        ("pack", "Compress .ootw bundle (Zstandard level 22)"),
+        ("pack", "Compress .ootw bundle (Zstandard level 19)"),
     };
     static readonly Dictionary<string, (double From, double Size)> WasmWeights = new()
     {
@@ -1463,7 +1463,7 @@ public partial class MainWindow : Window
         }
         if (current == "pack")
         {
-            BuildNote.Text = "Compressing .ootw bundle with Zstandard (max compression)…";
+            BuildNote.Text = "Compressing .ootw bundle with Zstandard (level 19)…";
             return;
         }
         BuildNote.Text = (updating ? "Working…" : lastBuildWasWasm ? "Compiling to WebAssembly & Zstandard" : "About 45 minutes on a fast PC, longer on a slower one") + tail;

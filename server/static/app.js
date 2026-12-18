@@ -21,6 +21,18 @@
   let hudHideTimer = null;
   let lastStatus = null;
 
+  window.addEventListener("error", (ev) => {
+    const detail = ev.error && ev.error.stack ? ev.error.stack : `${ev.message} (${ev.filename}:${ev.lineno}:${ev.colno})`;
+    console.error("[wasm:window:err]", detail);
+    if (typeof appendLogLine === "function") appendLogLine(`[wasm:window:err] ${detail}`);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    const detail = reason && reason.stack ? reason.stack : String(reason);
+    console.error("[wasm:rejection]", detail);
+    if (typeof appendLogLine === "function") appendLogLine(`[wasm:rejection] ${detail}`);
+  });
+
   const touchState = {
     buttons: new Array(17).fill(0),
     axes: [0, 0, 0, 0],
@@ -225,6 +237,7 @@
         throw new Error("createHookshotModule factory was not exported by /wasm/hookshot.js");
       }
 
+      console.log("[wasm] Launching module", { adapterName, args: [authUrl("/wasm/image.bin"), "--romfs", "/romfs", "--user", "/user"] });
       wasmModule = await createModule({
         canvas,
         authToken,
@@ -246,8 +259,19 @@
         ],
         arguments: [authUrl("/wasm/image.bin"), "--romfs", "/romfs", "--user", "/user"],
         locateFile: (path) => authUrl(`/wasm/${path}`),
-        print: (txt) => appendLogLine(`[wasm] ${txt}`),
-        printErr: (txt) => appendLogLine(`[wasm:err] ${txt}`),
+        onAbort: (what) => {
+          const stack = new Error("WASM abort").stack || "";
+          console.error("[wasm:abort]", what, "\n" + stack);
+          appendLogLine(`[wasm:abort] ${what}`);
+        },
+        print: (txt) => {
+          console.log(`[wasm] ${txt}`);
+          appendLogLine(`[wasm] ${txt}`);
+        },
+        printErr: (txt) => {
+          console.error(`[wasm:err] ${txt}`);
+          appendLogLine(`[wasm:err] ${txt}`);
+        },
         onHookshotAudioReady: (ringPtr) => startAudioWorklet(ringPtr),
         onHookshotSaveSync: () => syncSavesToIDBFS(),
       });
@@ -264,8 +288,10 @@
       wasmRunning = false;
       $("btn-launch-wasm").disabled = false;
       $("btn-overlay-launch").disabled = false;
-      $("runtime-progress").textContent = `Launch failed: ${err.message || err}`;
-      appendLogLine(`[wasm] Launch error: ${err.stack || err}`);
+      const msg = err && err.message ? err.message : String(err);
+      $("runtime-progress").textContent = `Launch failed: ${msg}`;
+      console.error("[wasm] Launch failed:", msg, err, err && err.stack ? "\n" + err.stack : "");
+      appendLogLine(`[wasm] Launch error: ${err && err.stack ? err.stack : msg}`);
     }
   }
 

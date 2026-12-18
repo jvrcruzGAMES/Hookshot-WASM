@@ -162,6 +162,12 @@ class WasmPipelineAndWebGPUTests(unittest.TestCase):
             self.assertTrue(srcs["wgpu"])
             self.assertTrue(srcs["suyu"])
 
+            fake_js = Path(td) / "hookshot.js"
+            fake_js.write_text("importJsDevice: (d, parentPtr = 0) => _emwgpuCreateQueue(parentPtr);\n", encoding="utf-8")
+            self.assertEqual(build_wasm.patch_wasm64_js(fake_js, "wasm32"), 0)
+            self.assertEqual(build_wasm.patch_wasm64_js(fake_js, "wasm64"), 1)
+            self.assertIn("parentPtr = 0n)", fake_js.read_text(encoding="utf-8"))
+
     def test_all_wgr_exports_implemented_in_wgpu_replay(self):
         backend = (ROOT / "host" / "rx_backend.c").read_text(encoding="utf-8")
         declared = set(re.findall(r"^[\w \*]*?\b(wgr_\w+)\(", backend, re.M)) | {"rx_collect_written"}
@@ -213,7 +219,7 @@ class OotwBundleAndBuilderTests(unittest.TestCase):
             (dist / "mods" / "00-dump-repair").mkdir(parents=True, exist_ok=True)
             (dist / "mods" / "00-dump-repair" / "fix.txt").write_text("ok", encoding="utf-8")
 
-    def test_pack_defaults_zstd_level22_includes_romfs_and_aux_assets(self):
+    def test_pack_defaults_zstd_level19_includes_romfs_and_aux_assets(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src_dist = root / "src_dist"
@@ -227,7 +233,7 @@ class OotwBundleAndBuilderTests(unittest.TestCase):
 
             self.assertEqual(packed["format"], "ootw")
             self.assertEqual(packed["compression"], "zstd")
-            self.assertEqual(packed["compression_level"], 22)
+            self.assertEqual(packed["compression_level"], 19)
             self.assertTrue(packed["includes_romfs"])
             self.assertEqual(packed["romfs_files"], 1)
             self.assertTrue(bundle.read_bytes().startswith(ootw.ZSTD_MAGIC))
@@ -238,7 +244,7 @@ class OotwBundleAndBuilderTests(unittest.TestCase):
 
             inspected = ootw.inspect_ootw(bundle)
             self.assertEqual(inspected["compression"], "zstd")
-            self.assertEqual(inspected["manifest"]["compression_level"], 22)
+            self.assertEqual(inspected["manifest"]["compression_level"], 19)
 
             res = ootw.unpack_ootw(bundle, dst_dist, bundle_filename="full.ootw")
             self.assertTrue(res["ok"])

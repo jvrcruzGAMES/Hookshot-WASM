@@ -176,7 +176,7 @@ def main() -> int:
         help="Exclude uncompiled data (romfs/, texts/, prompts/, wheel/, mods/, romfs_index.json, teleport_places.bin)",
     )
     p.add_argument("--compression", choices=("zstd", "lzma"), default="zstd", help="Archive compression format (default zstd)")
-    p.add_argument("--zstd-level", type=int, default=ootw.DEFAULT_ZSTD_LEVEL, help="Zstandard compression level 1..22 (default 22)")
+    p.add_argument("--zstd-level", type=int, default=ootw.DEFAULT_ZSTD_LEVEL, help="Zstandard compression level 1..22 (default 19)")
     p.add_argument("--lzma-preset", type=int, default=3, help="Legacy LZMA compression level 0..9 (default 3)")
     p.add_argument("--language", default="en-US")
     p.add_argument("--jobs", type=int, default=build_wasm.default_wasm_jobs())
