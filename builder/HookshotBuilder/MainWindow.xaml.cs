@@ -19,6 +19,7 @@ public partial class MainWindow : Window
 {
     const long NeededBytes = 45L << 30;   // (measured 2026-11-09: the game data 24.4 GB, the shader caches ~8 GB, the game 0.4 GB, the build files ~5 GB at their peak; the rest headroom)
     const long NeededWasmBytes = 60L << 30;
+    const long NeededWasmCompiledOnlyBytes = 10L << 30;
     static string DefaultWasmOut => System.IO.Path.Combine(BuilderHome.DefaultGame, "hookshot.ootw");
     Language lang = Strings.Default();
     string T(S s) => (int)s < lang.Text.Length ? lang.Text[(int)s] : Strings.All[0].Text[(int)s];
@@ -190,6 +191,7 @@ public partial class MainWindow : Window
     }
 
     bool IsWasmTarget => (TargetBox?.SelectedItem as ComboBoxItem)?.Tag as string == "wasm";
+    bool IsWasmCompiledOnly => WasmCompiledOnlyTick?.IsChecked == true;
     string SelectedWasmMemory => (WasmMemoryBox?.SelectedItem as ComboBoxItem)?.Tag as string ?? "wasm64";
 
     void ApplyTargetUi()
@@ -197,6 +199,7 @@ public partial class MainWindow : Window
         var wasm = IsWasmTarget;
         InstallLabel.Text = wasm ? "SAVE .OOTW BUNDLE TO" : "INSTALL THE GAME TO";
         WasmMemoryPanel.Visibility = wasm ? Visibility.Visible : Visibility.Collapsed;
+        WasmBundleSection.Visibility = wasm ? Visibility.Visible : Visibility.Collapsed;
         PrepareTick.Visibility = wasm ? Visibility.Collapsed : Visibility.Visible;
         UpscalerSection.Visibility = wasm ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -219,6 +222,13 @@ public partial class MainWindow : Window
         if (!targetInitializing) SaveSettings();
     }
 
+    void WasmCompiledOnlyChanged(object sender, RoutedEventArgs e)
+    {
+        if (targetInitializing) return;
+        Refresh();
+        SaveSettings();
+    }
+
     void RefreshMode()
     {
         if (BuildButton == null || updating || runner != null) return;
@@ -226,7 +236,9 @@ public partial class MainWindow : Window
         {
             mode = Mode.Build;
             FilesTitle.Text = "Build WebAssembly bundle (.ootw)";
-            FilesSub.Text = "Compile your game's WASM files and RomFS assets on this PC into a Zstandard-compressed .ootw archive, ready to upload to your server.";
+            FilesSub.Text = IsWasmCompiledOnly
+                ? "Compile only your game's WASM code (excluding RomFS and uncompiled data) into a compact Zstandard .ootw update bundle."
+                : "Compile your game's WASM files and RomFS assets on this PC into a Zstandard-compressed .ootw archive, ready to upload to your server.";
             BuildButton.Content = "Build .ootw bundle";
             BuildButton.IsEnabled = SourceReady && OutPath.Text.Length > 2;
             AboutText.Visibility = Visibility.Visible;
@@ -574,6 +586,7 @@ public partial class MainWindow : Window
         var wantMem = s.WasmMemoryMode == "wasm32" ? "wasm32" : "wasm64";
         foreach (ComboBoxItem item in WasmMemoryBox.Items)
             if ((string?)item.Tag == wantMem) { WasmMemoryBox.SelectedItem = item; break; }
+        WasmCompiledOnlyTick.IsChecked = s.WasmCompiledOnly;
         var wantWasm = string.Equals(s.BuildTarget, "wasm", StringComparison.OrdinalIgnoreCase);
         TargetBox.SelectedIndex = wantWasm ? 1 : 0;
         wasWasmTarget = wantWasm;
@@ -619,7 +632,8 @@ public partial class MainWindow : Window
                                           Track = chosenTrack ?? BuilderSettings.Load(SettingsPath)?.Track, Version = pinned,
                                           BuildTarget = IsWasmTarget ? "wasm" : "windows",
                                           WasmMemoryMode = SelectedWasmMemory,
-                                          WasmOut = BuilderHome.SavePath(wasmOut) };
+                                          WasmOut = BuilderHome.SavePath(wasmOut),
+                                          WasmCompiledOnly = IsWasmCompiledOnly };
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(SettingsPath)!);
             File.WriteAllText(SettingsPath, System.Text.Json.JsonSerializer.Serialize(s));
         }
@@ -865,8 +879,12 @@ public partial class MainWindow : Window
         if (BuildButton == null) return;
         BuildButton.IsEnabled = SourceReady && OutPath.Text.Length > 2;
         ShowWork();
-        var needed = IsWasmTarget ? NeededWasmBytes : NeededBytes;
-        var neededText = IsWasmTarget ? "10 GB" : "45 GB";
+        var needed = IsWasmTarget
+            ? (IsWasmCompiledOnly ? NeededWasmCompiledOnlyBytes : NeededWasmBytes)
+            : NeededBytes;
+        var neededText = IsWasmTarget
+            ? (IsWasmCompiledOnly ? "10 GB" : "60 GB")
+            : "45 GB";
         try
         {
             var root = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(OutPath.Text))!;
@@ -1086,7 +1104,7 @@ public partial class MainWindow : Window
                 "--out", wasmDist,
                 "--work", Storage.Work,
                 "--ootw", ootwPath,
-                "--include-romfs",
+                IsWasmCompiledOnly ? "--compiled-only" : "--include-romfs",
                 "--zstd-level", "22",
                 "--language", lang.Code,
                 "--memory-mode", SelectedWasmMemory,

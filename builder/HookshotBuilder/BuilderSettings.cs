@@ -18,6 +18,7 @@ sealed class BuilderSettings
     public string? BuildTarget { get; set; }   // ("windows" or "wasm")
     public string? WasmMemoryMode { get; set; }   // ("wasm64" or "wasm32")
     public string? WasmOut { get; set; }   // (output .ootw bundle path)
+    public bool WasmCompiledOnly { get; set; }   // (exclude RomFS and uncompiled data from .ootw)
 
     public static BuilderSettings? Load(string path)
     {

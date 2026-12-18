@@ -170,6 +170,11 @@ def main() -> int:
     p.add_argument("--ootw", help="Optional output path for compressed .ootw bundle")
     p.add_argument("--include-romfs", dest="include_romfs", action="store_true", default=True, help="Include romfs/ tree inside the .ootw bundle (default)")
     p.add_argument("--no-romfs", dest="include_romfs", action="store_false", help="Exclude romfs/ tree from the .ootw bundle")
+    p.add_argument(
+        "--compiled-only",
+        action="store_true",
+        help="Exclude uncompiled data (romfs/, texts/, prompts/, wheel/, mods/, romfs_index.json, teleport_places.bin)",
+    )
     p.add_argument("--compression", choices=("zstd", "lzma"), default="zstd", help="Archive compression format (default zstd)")
     p.add_argument("--zstd-level", type=int, default=ootw.DEFAULT_ZSTD_LEVEL, help="Zstandard compression level 1..22 (default 22)")
     p.add_argument("--lzma-preset", type=int, default=3, help="Legacy LZMA compression level 0..9 (default 3)")
@@ -205,7 +210,9 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        skip_romfs_extract = bool(a.ootw) and not bool(a.include_romfs)
+        include_data = not bool(a.compiled_only)
+        include_romfs = bool(a.include_romfs) and include_data
+        skip_romfs_extract = bool(a.ootw) and not include_romfs
 
         print("@@stage read Preparing game dump", flush=True)
         if a.nup:
@@ -267,7 +274,7 @@ def main() -> int:
         shutil.copy2(image_src, out_dir / "image.bin")
         (out_dir / "language.txt").write_text(f"{a.language}\n", encoding="utf-8")
 
-        if romfs_dir.is_dir():
+        if romfs_dir.is_dir() and include_data:
             nx2_dir = ROOT / "nx2"
             repair = nx2_dir / "repair_dump.py"
             if repair.is_file():
@@ -329,7 +336,8 @@ def main() -> int:
                     "memory_mode": a.memory_mode,
                     "language": a.language,
                     "romfs_files": len(index),
-                    "includes_romfs": bool(a.include_romfs and romfs_dir.is_dir()),
+                    "includes_romfs": bool(include_romfs and romfs_dir.is_dir()),
+                    "compiled_only": bool(a.compiled_only),
                 }
             ),
             encoding="utf-8",
@@ -337,10 +345,11 @@ def main() -> int:
 
         if a.ootw:
             ootw_path = Path(a.ootw).resolve()
+            kind_label = "compiled-only .ootw bundle" if a.compiled_only else ".ootw bundle"
             if a.compression == "zstd":
-                print(f"@@stage pack Compressing .ootw bundle (Zstandard level {a.zstd_level})", flush=True)
+                print(f"@@stage pack Compressing {kind_label} (Zstandard level {a.zstd_level})", flush=True)
             else:
-                print(f"@@stage pack Compressing .ootw bundle (LZMA preset {a.lzma_preset})", flush=True)
+                print(f"@@stage pack Compressing {kind_label} (LZMA preset {a.lzma_preset})", flush=True)
             last_pct = [-1]
 
             def _on_pack_progress(frac: float) -> None:
@@ -352,8 +361,9 @@ def main() -> int:
             ootw.pack_ootw(
                 out_dir,
                 ootw_path,
-                include_romfs=bool(a.include_romfs),
-                romfs_dir=romfs_dir if romfs_dir.is_dir() else None,
+                include_romfs=include_romfs,
+                include_data=include_data,
+                romfs_dir=romfs_dir if (include_romfs and romfs_dir.is_dir()) else None,
                 compression=a.compression,
                 zstd_level=int(a.zstd_level),
                 lzma_preset=int(a.lzma_preset),

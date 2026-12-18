@@ -369,20 +369,73 @@ class OotwBundleAndBuilderTests(unittest.TestCase):
         settings_cs = (ROOT / "builder" / "HookshotBuilder" / "BuilderSettings.cs").read_text(encoding="utf-8")
         self.assertIn("BuildTarget", settings_cs)
         self.assertIn("WasmMemoryMode", settings_cs)
+        self.assertIn("WasmCompiledOnly", settings_cs)
 
         xaml = (ROOT / "builder" / "HookshotBuilder" / "MainWindow.xaml").read_text(encoding="utf-8")
         self.assertIn('x:Name="TargetBox"', xaml)
         self.assertIn('Tag="wasm"', xaml)
+        self.assertIn('x:Name="WasmCompiledOnlyTick"', xaml)
         self.assertIn(".ootw", xaml)
 
         main_cs = (ROOT / "builder" / "HookshotBuilder" / "MainWindow.xaml.cs").read_text(encoding="utf-8")
         self.assertIn("make_wasm_game.py", main_cs)
         self.assertIn("--ootw", main_cs)
+        self.assertIn("--compiled-only", main_cs)
 
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
         self.assertIn("*.ootw", gitignore)
         self.assertIn("*.ootw", dockerignore)
+
+    def test_pack_and_unpack_compiled_only_preserves_existing_data(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            full_dist = root / "full_dist"
+            update_dist = root / "update_dist"
+            srv_dist = root / "srv_dist"
+            self._make_fake_dist(full_dist, with_romfs=True, with_aux=True)
+            self._make_fake_dist(update_dist, with_romfs=True, with_aux=True)
+            (update_dist / "hookshot.js").write_text("// updated hookshot.js", encoding="utf-8")
+            (update_dist / "hookshot.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00" + b"NEW!")
+
+            # Install initial full bundle onto server dist
+            full_bundle = root / "full.ootw"
+            ootw.pack_ootw(full_dist, full_bundle, zstd_level=1, zstd_threads=1)
+            ootw.unpack_ootw(full_bundle, srv_dist)
+
+            # Pack compiled-only bundle (excludes romfs/, romfs_index.json, teleport_places.bin, texts/, prompts/, wheel/, mods/)
+            code_bundle = root / "code_only.ootw"
+            packed = ootw.pack_ootw(
+                update_dist,
+                code_bundle,
+                include_romfs=False,
+                include_data=False,
+                zstd_level=1,
+                zstd_threads=1,
+            )
+            self.assertTrue(packed["compiled_only"])
+            self.assertFalse(packed["includes_romfs"])
+            for excluded in ("romfs/a/b.zs", "romfs_index.json", "teleport_places.bin", "texts/en-US.zs", "wheel/icons.bin"):
+                self.assertNotIn(excluded, packed["files"])
+            for included in ("hookshot.js", "hookshot.wasm", "image.bin"):
+                self.assertIn(included, packed["files"])
+
+            # Unpack compiled-only update onto server dist; compiled files update, existing data is preserved
+            res = ootw.unpack_ootw(code_bundle, srv_dist, bundle_filename="code_only.ootw")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["compiled_only"])
+            self.assertFalse(res["includes_romfs"])
+            self.assertEqual((srv_dist / "hookshot.js").read_text(encoding="utf-8"), "// updated hookshot.js")
+            self.assertEqual((srv_dist / "romfs" / "a" / "b.zs").read_bytes(), b"HELLO")
+            self.assertEqual((srv_dist / "teleport_places.bin").read_bytes(), b"TPP2\x00\x00\x00\x00")
+            self.assertEqual((srv_dist / "texts" / "en-US.zs").read_bytes(), b"TEXTS")
+            self.assertEqual((srv_dist / "wheel" / "icons.bin").read_bytes(), b"ICONS")
+            self.assertEqual(json.loads((srv_dist / "romfs_index.json").read_text(encoding="utf-8")), {"a/b.zs": 5})
+
+            meta = json.loads((srv_dist / "build_meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["includes_romfs"])
+            self.assertEqual(meta["romfs_files"], 1)
+            self.assertTrue(meta["compiled_only"])
 
     def test_default_wasm_jobs_and_cache_key_migration(self):
         self.assertEqual(build_wasm.default_wasm_jobs({"HOOKSHOT_JOBS": "6"}, cpu_count=20, total_ram_gb=32), 6)

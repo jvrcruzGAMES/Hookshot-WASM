@@ -874,10 +874,13 @@
       }
 
       const installedCount = result.file_count ?? (result.files ? result.files.length : 0);
+      const bundleKind = result.includes_romfs
+        ? " (including RomFS)"
+        : result.compiled_only
+          ? " (compiled code only; existing RomFS/data preserved)"
+          : " (existing RomFS preserved)";
       $("ootw-status-text").textContent =
-        `Installed ${installedCount} file(s) from .ootw bundle` +
-        (result.includes_romfs ? " (including RomFS)" : "") +
-        ". Refreshing status...";
+        `Installed ${installedCount} file(s) from .ootw bundle${bundleKind}. Refreshing status...`;
       const res = await apiFetch("/api/status");
       updateStatusUI(await res.json());
       refreshLogs();
@@ -956,10 +959,13 @@
         throw new Error(result.error || `Import failed (HTTP ${res.status})`);
       }
       const installedCount = result.file_count ?? (result.files ? result.files.length : 0);
+      const bundleKind = result.includes_romfs
+        ? " (including RomFS)"
+        : result.compiled_only
+          ? " (compiled code only; existing RomFS/data preserved)"
+          : " (existing RomFS preserved)";
       $("ootw-import-status").textContent =
-        `Imported ${installedCount} file(s)` +
-        (result.includes_romfs ? " (including RomFS)" : "") +
-        ". Refreshing status...";
+        `Imported ${installedCount} file(s)${bundleKind}. Refreshing status...`;
       const stRes = await apiFetch("/api/status");
       updateStatusUI(await stRes.json());
       refreshLogs();

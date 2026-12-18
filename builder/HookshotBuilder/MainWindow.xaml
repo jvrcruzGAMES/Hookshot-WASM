@@ -243,6 +243,14 @@
             </StackPanel>
           </Grid>
 
+          <StackPanel x:Name="WasmBundleSection" Grid.Row="7" Margin="0,14,0,0" Visibility="Collapsed">
+            <CheckBox x:Name="WasmCompiledOnlyTick" Style="{StaticResource Tick}" IsChecked="False"
+                      Checked="WasmCompiledOnlyChanged" Unchecked="WasmCompiledOnlyChanged"
+                      Content="Compiled code only (exclude RomFS and uncompiled data)"/>
+            <TextBlock Style="{StaticResource Note}" FontSize="12" Margin="26,4,0,0" TextWrapping="Wrap"
+                       Text="Packages only hookshot.js, hookshot.wasm, image.bin, and metadata. Much smaller and faster; keeps existing RomFS and data on your server."/>
+          </StackPanel>
+
           <!-- NVIDIA DLSS: off unless ticked. Ticking it shows NVIDIA's license; the build downloads NVIDIA's SDK under it
                (make_game.py, scripts/ngx_sdk.py). Nothing of NVIDIA's comes with the builder -->
           <StackPanel x:Name="UpscalerSection" Grid.Row="7" Margin="0,14,0,0">

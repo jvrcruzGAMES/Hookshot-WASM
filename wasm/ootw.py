@@ -56,6 +56,8 @@ XZ_MAGIC = b"\xfd7zXZ\x00"
 DEFAULT_ZSTD_LEVEL = 22
 
 REQUIRED_FILES = ("hookshot.js", "hookshot.wasm", "image.bin")
+DATA_TOP_FILES = ("romfs_index.json", "teleport_places.bin")
+COMPILED_ONLY_TOP_FILES = ("hookshot.worker.js", "build_meta.json", "language.txt")
 OPTIONAL_TOP_FILES = (
     "hookshot.worker.js",
     "romfs_index.json",
@@ -192,25 +194,28 @@ def _collect_pack_entries(
     dist: Path,
     include_romfs: bool,
     romfs_dir: Path | None = None,
+    include_data: bool = True,
 ) -> list[tuple[str, Path]]:
     for req in REQUIRED_FILES:
         if not (dist / req).is_file():
             raise OotwError(f"Missing required WASM artifact in {dist}: {req}")
 
     entries: list[tuple[str, Path]] = []
-    for name in REQUIRED_FILES + OPTIONAL_TOP_FILES:
+    top_names = REQUIRED_FILES + (OPTIONAL_TOP_FILES if include_data else COMPILED_ONLY_TOP_FILES)
+    for name in top_names:
         p = dist / name
         if p.is_file() and not p.is_symlink():
             entries.append((name, p))
 
-    for dname in ALLOWED_DATA_DIRS:
-        if dname == "romfs":
-            continue
-        sub = dist / dname
-        if sub.is_dir():
-            entries.extend(_walk_subdir(sub, dname))
+    if include_data:
+        for dname in ALLOWED_DATA_DIRS:
+            if dname == "romfs":
+                continue
+            sub = dist / dname
+            if sub.is_dir():
+                entries.extend(_walk_subdir(sub, dname))
 
-    if include_romfs:
+    if include_romfs and include_data:
         romfs_src = Path(romfs_dir) if romfs_dir is not None else (dist / "romfs")
         if not romfs_src.is_dir():
             raise OotwError(f"RomFS requested in .ootw, but {romfs_src} does not exist")
@@ -224,6 +229,7 @@ def pack_ootw(
     out_path: str | Path,
     *,
     include_romfs: bool = True,
+    include_data: bool = True,
     romfs_dir: str | Path | None = None,
     compression: str = "zstd",
     zstd_level: int = DEFAULT_ZSTD_LEVEL,
@@ -231,7 +237,7 @@ def pack_ootw(
     lzma_preset: int | None = None,
     on_progress: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Package WASM build outputs and game assets into a Zstandard-compressed .ootw bundle."""
+    """Package WASM build outputs (and optionally game data/RomFS) into an .ootw bundle."""
     dist = Path(dist_dir).resolve()
     out = Path(out_path).resolve()
     if not dist.is_dir():
@@ -245,10 +251,12 @@ def pack_ootw(
     else:
         level = max(0, min(9, int(6 if lzma_preset is None else lzma_preset)))
 
+    effective_romfs = bool(include_romfs and include_data)
     entries = _collect_pack_entries(
         dist,
-        include_romfs=include_romfs,
+        include_romfs=effective_romfs,
         romfs_dir=Path(romfs_dir).resolve() if romfs_dir is not None else None,
+        include_data=bool(include_data),
     )
 
     meta: dict[str, Any] = {}
@@ -323,7 +331,8 @@ def pack_ootw(
         "compression_level": level,
         "memory_mode": memory_mode,
         "language": language,
-        "includes_romfs": bool(include_romfs),
+        "includes_romfs": effective_romfs,
+        "compiled_only": not bool(include_data),
         "romfs_files": romfs_files_count,
         "created_at": _utc_now_iso(),
         "files": file_records,
@@ -560,6 +569,17 @@ def unpack_ootw(
                 if exp_sha and str(exp_sha).lower() != digest.lower():
                     raise OotwError(f"SHA-256 verification failed for {rel_key}")
 
+        # Snapshot existing build_meta.json before top-level files are replaced
+        merged_meta: dict[str, Any] = {}
+        meta_path = dist / "build_meta.json"
+        if meta_path.is_file():
+            try:
+                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(old_meta, dict):
+                    merged_meta.update(old_meta)
+            except Exception:
+                pass
+
         # Move top-level artifacts into dist_dir atomically
         for name in REQUIRED_FILES + OPTIONAL_TOP_FILES:
             staged_file = stage_dir / name
@@ -604,24 +624,22 @@ def unpack_ootw(
                 idx_path.write_text(json.dumps(romfs_entries, separators=(",", ":"), sort_keys=True), encoding="utf-8")
 
         # Merge/write build_meta.json recording upload source
-        merged_meta: dict[str, Any] = {}
-        meta_path = dist / "build_meta.json"
-        if meta_path.is_file():
-            try:
-                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(old_meta, dict):
-                    merged_meta.update(old_meta)
-            except Exception:
-                pass
         if manifest.get("memory_mode"):
             merged_meta["memory_mode"] = manifest["memory_mode"]
         if manifest.get("language"):
             merged_meta["language"] = manifest["language"]
-        if manifest.get("romfs_files") is not None:
-            merged_meta["romfs_files"] = manifest["romfs_files"]
-        if has_romfs and romfs_entries and not merged_meta.get("romfs_files"):
-            merged_meta["romfs_files"] = len(romfs_entries)
-        merged_meta["includes_romfs"] = bool(has_romfs)
+        if has_romfs:
+            if manifest.get("romfs_files") is not None:
+                merged_meta["romfs_files"] = manifest["romfs_files"]
+            if romfs_entries and not merged_meta.get("romfs_files"):
+                merged_meta["romfs_files"] = len(romfs_entries)
+            merged_meta["includes_romfs"] = True
+        elif not (dist / "romfs").is_dir():
+            if manifest.get("romfs_files") is not None:
+                merged_meta["romfs_files"] = manifest["romfs_files"]
+            merged_meta["includes_romfs"] = False
+        compiled_only = bool(manifest.get("compiled_only", False) or (not has_romfs and not included_dirs))
+        merged_meta["compiled_only"] = compiled_only
         merged_meta["compression"] = detected_comp
         merged_meta["source"] = "ootw-upload"
         merged_meta["bundle_filename"] = bundle_filename or archive.name
@@ -638,6 +656,7 @@ def unpack_ootw(
             "file_count": len(files_list),
             "extracted_bytes": total_extracted_bytes,
             "includes_romfs": bool(has_romfs),
+            "compiled_only": compiled_only,
         }
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -680,6 +699,11 @@ def main() -> int:
     sp.add_argument("--out", required=True)
     sp.add_argument("--include-romfs", dest="include_romfs", action="store_true", default=True)
     sp.add_argument("--no-romfs", dest="include_romfs", action="store_false")
+    sp.add_argument(
+        "--compiled-only",
+        action="store_true",
+        help="Exclude uncompiled data (romfs/, texts/, prompts/, wheel/, mods/, romfs_index.json, teleport_places.bin)",
+    )
     sp.add_argument("--romfs-dir", default=None)
     sp.add_argument("--compression", choices=("zstd", "lzma"), default="zstd")
     sp.add_argument("--level", type=int, default=DEFAULT_ZSTD_LEVEL)
@@ -699,7 +723,8 @@ def main() -> int:
             res = pack_ootw(
                 a.dist,
                 a.out,
-                include_romfs=a.include_romfs,
+                include_romfs=False if a.compiled_only else a.include_romfs,
+                include_data=not a.compiled_only,
                 romfs_dir=a.romfs_dir,
                 compression=a.compression,
                 zstd_level=a.level,

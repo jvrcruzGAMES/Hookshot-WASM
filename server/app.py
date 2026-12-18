@@ -115,6 +115,7 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
             "file_count": res.get("file_count", len(res.get("files", ()))),
             "extracted_bytes": res.get("extracted_bytes", 0),
             "includes_romfs": bool(res.get("includes_romfs")),
+            "compiled_only": bool(res.get("compiled_only")),
             "compression": res.get("compression", ""),
             "meta": res.get("meta", {}),
         }
