@@ -478,8 +478,14 @@
     pill.textContent = bundle.ready ? "WASM: Ready" : "WASM: Not Built";
     pill.className = `pill ${bundle.ready ? "pill-ok" : "pill-muted"}`;
 
+    const meta = bundle.meta || {};
+    const sourceLabel = meta.source === "ootw-upload"
+      ? `Uploaded (.ootw${meta.bundle_filename ? `: ${meta.bundle_filename}` : ""})`
+      : (bundle.ready ? "Server Build" : "—");
     renderKV($("bundle-info-list"), [
-      ["Status", bundle.ready ? "Ready to Launch" : "Needs Build"],
+      ["Status", bundle.ready ? "Ready to Launch" : "Needs .ootw Upload or Build"],
+      ["Source", sourceLabel],
+      ["RomFS", bundle.romfs_ready ? "Mounted / Ready" : "Not mounted"],
       ["hookshot.js", fmtBytes(files["hookshot.js"])],
       ["hookshot.wasm", fmtBytes(files["hookshot.wasm"])],
       ["image.bin", fmtBytes(files["image.bin"])],
@@ -497,7 +503,8 @@
     if (st.build) updateBuildUI(st.build);
 
     const badges = [
-      bundle.ready ? "WASM Bundle Ready" : "Needs Build",
+      bundle.ready ? "WASM Bundle Ready" : "Upload .ootw or Build",
+      bundle.romfs_ready ? "RomFS Ready" : "RomFS Missing",
       dump ? `Dump: ${dump.label}` : "No Dump Mounted",
       navigator.gpu ? "WebGPU OK" : "No WebGPU",
       window.crossOriginIsolated ? "COOP/COEP OK" : "No COOP/COEP",
@@ -507,6 +514,9 @@
     const building = st.build && st.build.status === "running";
     $("btn-build-start").disabled = !dump || building;
     $("btn-build-cancel").disabled = !building;
+    if ($("btn-ootw-upload") && !ootwUploading) {
+      $("btn-ootw-upload").disabled = !selectedOotwFile || building;
+    }
   }
 
   function updateBuildUI(build) {
@@ -570,8 +580,19 @@
   }
   document.addEventListener("mousemove", resetHudIdle);
 
+  function activateTab(tabName) {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    if (tabName === "logs") refreshLogs();
+    if (tabName === "saves") listBrowserSaves();
+  }
+
   $("btn-launch-wasm").onclick = launchWasm;
   $("btn-overlay-launch").onclick = launchWasm;
+  $("btn-overlay-upload").onclick = () => {
+    drawer.classList.remove("hidden");
+    activateTab("build");
+  };
   $("btn-overlay-manage").onclick = () => drawer.classList.remove("hidden");
   $("btn-drawer").onclick = () => drawer.classList.toggle("hidden");
   $("btn-drawer-close").onclick = () => drawer.classList.add("hidden");
@@ -612,15 +633,104 @@
   };
 
   document.querySelectorAll(".tab").forEach((tab) => {
-    tab.onclick = () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      tab.classList.add("active");
-      $(`tab-${tab.dataset.tab}`).classList.add("active");
-      if (tab.dataset.tab === "logs") refreshLogs();
-      if (tab.dataset.tab === "saves") listBrowserSaves();
-    };
+    tab.onclick = () => activateTab(tab.dataset.tab);
   });
+
+  // ---- Precompiled .ootw LZMA Bundle Upload ----
+  let selectedOotwFile = null;
+  let ootwUploading = false;
+  const ootwDropzone = $("ootw-dropzone");
+  const ootwFileInput = $("ootw-file-input");
+
+  function setOotwFile(file) {
+    selectedOotwFile = file || null;
+    if (selectedOotwFile) {
+      $("ootw-file-meta").textContent = `${selectedOotwFile.name} (${fmtBytes(selectedOotwFile.size)})`;
+      $("ootw-status-text").textContent = "Ready to upload and verify";
+    } else {
+      $("ootw-file-meta").textContent = "No archive selected";
+      $("ootw-status-text").textContent = "Waiting for .ootw archive";
+    }
+    const building = lastStatus && lastStatus.build && lastStatus.build.status === "running";
+    $("btn-ootw-upload").disabled = !selectedOotwFile || ootwUploading || building;
+  }
+
+  ootwFileInput.addEventListener("change", (e) => {
+    setOotwFile(e.target.files && e.target.files[0]);
+  });
+
+  ootwDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    ootwDropzone.classList.add("dragover");
+  });
+  ootwDropzone.addEventListener("dragleave", () => ootwDropzone.classList.remove("dragover"));
+  ootwDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    ootwDropzone.classList.remove("dragover");
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) setOotwFile(file);
+  });
+
+  $("btn-ootw-upload").onclick = async () => {
+    if (!selectedOotwFile || ootwUploading) return;
+    ootwUploading = true;
+    $("btn-ootw-upload").disabled = true;
+    $("ootw-progress-bar").style.width = "0%";
+    $("ootw-status-text").textContent = `Uploading ${selectedOotwFile.name}...`;
+
+    try {
+      const result = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/bundle/upload");
+        if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+        xhr.setRequestHeader("X-Filename", selectedOotwFile.name || "bundle.ootw");
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+        xhr.upload.onprogress = (ev) => {
+          if (!ev.lengthComputable || ev.total <= 0) return;
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          $("ootw-progress-bar").style.width = `${pct}%`;
+          if (ev.loaded >= ev.total) {
+            $("ootw-status-text").textContent = "Decompressing LZMA archive and verifying SHA-256 checksums on server...";
+          } else {
+            $("ootw-status-text").textContent = `Uploading ${pct}% (${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)})`;
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status === 401) {
+            authModal.classList.remove("hidden");
+            reject(new Error("Unauthorized"));
+            return;
+          }
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+            resolve(data);
+          } else {
+            reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error("Network error during .ootw upload"));
+        xhr.send(selectedOotwFile);
+      });
+
+      $("ootw-progress-bar").style.width = "100%";
+      $("ootw-status-text").textContent =
+        `Installed ${result.files ? result.files.length : 0} file(s) from .ootw bundle` +
+        (result.includes_romfs ? " (including RomFS)" : "") +
+        ". Refreshing status...";
+      const res = await apiFetch("/api/status");
+      updateStatusUI(await res.json());
+      refreshLogs();
+    } catch (err) {
+      $("ootw-status-text").textContent = `Upload failed: ${err.message || err}`;
+    } finally {
+      ootwUploading = false;
+      const building = lastStatus && lastStatus.build && lastStatus.build.status === "running";
+      $("btn-ootw-upload").disabled = !selectedOotwFile || building;
+    }
+  };
 
   $("btn-check-dump").onclick = async () => {
     $("dump-check-msg").textContent = "Checking dump...";

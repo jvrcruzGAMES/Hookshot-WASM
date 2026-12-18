@@ -42,6 +42,7 @@
           <div id="overlay-badges" class="overlay-badges"></div>
           <div class="overlay-actions">
             <button id="btn-overlay-launch" class="btn btn-primary btn-lg">Launch in Browser</button>
+            <button id="btn-overlay-upload" class="btn btn-accent btn-lg">Upload .ootw Bundle</button>
             <button id="btn-overlay-manage" class="btn btn-lg">Open WASM Manager</button>
           </div>
           <p id="runtime-progress" class="overlay-hint">
@@ -89,7 +90,7 @@
 
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="status">Browser &amp; Bundle</button>
-        <button class="tab" data-tab="build">Build WASM</button>
+        <button class="tab" data-tab="build">Upload / Build</button>
         <button class="tab" data-tab="logs">Logs</button>
         <button class="tab" data-tab="saves">Browser Saves</button>
         <button class="tab" data-tab="controls">Controls</button>
@@ -108,6 +109,25 @@
         </section>
 
         <section id="tab-build" class="tab-panel">
+          <div class="card">
+            <h3>Upload Precompiled .ootw Bundle (LZMA)</h3>
+            <p class="muted-note">
+              Compile your game's WASM bundle on your PC with <code>HookshotBuilder.exe</code> (target: <em>WebAssembly bundle (.ootw, LZMA)</em>), then upload it here.
+            </p>
+            <div id="ootw-dropzone" class="dropzone" tabindex="0">
+              <input id="ootw-file-input" type="file" accept=".ootw" class="dropzone-input" />
+              <div class="dropzone-title">Drop a <code>.ootw</code> file here or click to browse</div>
+              <div id="ootw-file-meta" class="dropzone-meta">No archive selected</div>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ootw-upload" class="btn btn-primary" disabled>Upload &amp; Install .ootw</button>
+            </div>
+            <div class="progress-wrap">
+              <div id="ootw-progress-bar" class="progress-bar" style="width: 0%"></div>
+            </div>
+            <p id="ootw-status-text" class="muted-note">Waiting for .ootw archive</p>
+          </div>
+
           <div class="card">
             <h3>Mounted Dump</h3>
             <dl id="dump-info-list" class="kv-list"></dl>

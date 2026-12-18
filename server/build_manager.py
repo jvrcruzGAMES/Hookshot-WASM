@@ -16,6 +16,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from server.config import ServerConfig
+from wasm.ootw import OotwError, unpack_ootw
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,7 @@ class WasmBuildManager:
         self._on_event = on_event
         self.build_state = BuildState()
         self._build_proc: asyncio.subprocess.Process | None = None
+        self._installing: bool = False
         self._logs: deque[str] = deque(maxlen=600)
         self._lock = asyncio.Lock()
         self._emcc_version_cache: str | None = None
@@ -254,10 +256,13 @@ class WasmBuildManager:
     def is_build_running(self) -> bool:
         return self._build_proc is not None and self._build_proc.returncode is None
 
+    def is_installing(self) -> bool:
+        return self._installing
+
     def bundle_artifacts(self) -> dict[str, Any]:
         dist = Path(self.config.dist_dir)
-        files = {}
-        for name in ("hookshot.js", "hookshot.wasm", "image.bin", "romfs_index.json"):
+        files: dict[str, int | None] = {}
+        for name in ("hookshot.js", "hookshot.wasm", "hookshot.worker.js", "image.bin", "romfs_index.json"):
             p = dist / name
             files[name] = p.stat().st_size if p.is_file() else None
         ready = all(files[n] is not None for n in ("hookshot.js", "hookshot.wasm", "image.bin"))
@@ -268,7 +273,8 @@ class WasmBuildManager:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 meta = {}
-        return {"ready": ready, "files": files, "meta": meta}
+        romfs = self.romfs_root()
+        return {"ready": ready, "romfs_ready": bool(romfs and os.path.isdir(romfs)), "files": files, "meta": meta}
 
     def romfs_root(self) -> str:
         dist_romfs = os.path.join(self.config.dist_dir, "romfs")
@@ -358,6 +364,8 @@ class WasmBuildManager:
         async with self._lock:
             if self.is_build_running():
                 return {"started": False, "reason": "A WASM build is already in progress"}
+            if self._installing:
+                return {"started": False, "reason": "An .ootw bundle installation is already in progress"}
 
             dump = discover_dump(self.config.dump_dir)
             if dump is None:
@@ -452,6 +460,68 @@ class WasmBuildManager:
             if not self.build_state.error:
                 self.build_state.error = f"Builder exited with code {rc}"
         await self._emit({"type": "build", "build": self.build_state.to_dict()})
+
+    async def install_ootw(self, archive_path: str | Path, filename: str = "bundle.ootw") -> dict[str, Any]:
+        """Verify and extract an uploaded LZMA .ootw bundle into dist_dir."""
+        async with self._lock:
+            if self.is_build_running():
+                return {"ok": False, "error": "Cannot install .ootw bundle while a WASM build is running"}
+            if self._installing:
+                return {"ok": False, "error": "Another .ootw bundle installation is already in progress"}
+
+            self._installing = True
+            started_at = time.time()
+            self.build_state = BuildState(
+                status="running",
+                stage="unpack",
+                stage_text=f"Decompressing {filename} (LZMA)...",
+                progress=0.5,
+                started_at=started_at,
+            )
+            self._append_log(f"[ootw] Installing uploaded bundle {filename}...")
+            await self._emit({"type": "log", "line": f"[ootw] Installing uploaded bundle {filename}..."})
+            await self._emit({"type": "build", "build": self.build_state.to_dict()})
+
+            try:
+                os.makedirs(self.config.dist_dir, exist_ok=True)
+                res = await asyncio.to_thread(
+                    unpack_ootw,
+                    archive_path,
+                    self.config.dist_dir,
+                    bundle_filename=filename,
+                )
+                self.build_state.finished_at = time.time()
+                self.build_state.status = "done"
+                self.build_state.stage = "done"
+                self.build_state.progress = 1.0
+                self.build_state.stage_text = f"Installed {filename}"
+                msg = (
+                    f"[ootw] Installed {filename} "
+                    f"({len(res['files'])} file(s), {res['extracted_bytes'] / (1024 * 1024):.1f} MB extracted)"
+                )
+                self._append_log(msg)
+                await self._emit({"type": "log", "line": msg})
+                await self._emit({"type": "build", "build": self.build_state.to_dict()})
+                await self._emit({"type": "status", "status": await self.get_status()})
+                return res
+            except OotwError as exc:
+                self.build_state.finished_at = time.time()
+                self.build_state.status = "error"
+                self.build_state.error = str(exc)
+                self._append_log(f"[ootw] Install failed: {exc}")
+                await self._emit({"type": "log", "line": f"[ootw] Install failed: {exc}"})
+                await self._emit({"type": "build", "build": self.build_state.to_dict()})
+                return {"ok": False, "error": str(exc)}
+            except Exception as exc:
+                self.build_state.finished_at = time.time()
+                self.build_state.status = "error"
+                self.build_state.error = str(exc)
+                self._append_log(f"[ootw] Unexpected error: {exc}")
+                await self._emit({"type": "log", "line": f"[ootw] Unexpected error: {exc}"})
+                await self._emit({"type": "build", "build": self.build_state.to_dict()})
+                return {"ok": False, "error": str(exc)}
+            finally:
+                self._installing = False
 
     async def cancel_build(self) -> dict[str, Any]:
         proc = self._build_proc

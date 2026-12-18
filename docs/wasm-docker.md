@@ -33,10 +33,15 @@ Build the static recompilation of *The Legend of Zelda: Ocarina of Time* (Switch
    docker compose up -d --build
    ```
 
-3. **Build & Play:**
+3. **Option A — Compile a `.ootw` bundle on your PC (`HookshotBuilder.exe`) and upload it:**
+   - In `HookshotBuilder.exe`, select your game dump, switch **BUILD TARGET** to **WebAssembly bundle (.ootw, LZMA)**, choose `wasm64` (or `wasm32`) and output path (`hookshot.ootw`), and click **Build .ootw bundle**.
+   - Open `http://localhost:8080` → **Upload .ootw Bundle** (or **WASM Manager → Upload / Build**) and drop/upload your `.ootw` archive.
+   - Ensure your extracted `romfs/` (or `.nup`/`.nx` whose `romfs/` you extracted, or a `.ootw` packed with `--include-romfs`) is available in `wasm-data/dump` or `wasm-data/dist/romfs`.
+
+4. **Option B — Compile directly on the server:**
    - Open `http://localhost:8080` in Chrome/Edge/Firefox.
-   - Open **WASM Manager → Build WASM**, verify your dump, choose `wasm64` (or `wasm32`) and your language, and click **Build WASM**.
-   - Once built, click **Launch in Browser** to run Hookshot in WebGPU.
+   - Open **WASM Manager → Upload / Build**, verify your dump, choose `wasm64` (or `wasm32`) and your language, and click **Build WASM**.
+   - Once built or uploaded, click **Launch in Browser** to run Hookshot in WebGPU.
 
 ---
 

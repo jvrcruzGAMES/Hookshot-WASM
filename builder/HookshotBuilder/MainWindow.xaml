@@ -104,6 +104,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
           <StackPanel>
             <TextBlock x:Name="FilesTitle" Style="{StaticResource Heading}" Text="Build your game"/>
@@ -140,6 +141,28 @@
           <Grid Grid.Row="4" Margin="0,16,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="20"/><ColumnDefinition Width="200"/></Grid.ColumnDefinitions>
             <StackPanel>
+              <TextBlock x:Name="TargetLabel" Style="{StaticResource Label}" Text="BUILD TARGET"/>
+              <ComboBox x:Name="TargetBox" Style="{StaticResource Choice}" IsEditable="False"
+                        AutomationProperties.Name="Build target" AutomationProperties.LabeledBy="{Binding ElementName=TargetLabel}"
+                        SelectionChanged="TargetChanged">
+                <ComboBoxItem Content="Windows PC (hookshot.exe)" Tag="windows"/>
+                <ComboBoxItem Content="WebAssembly bundle (.ootw, LZMA)" Tag="wasm"/>
+              </ComboBox>
+            </StackPanel>
+            <StackPanel x:Name="WasmMemoryPanel" Grid.Column="2" Visibility="Collapsed">
+              <TextBlock x:Name="WasmMemoryLabel" Style="{StaticResource Label}" Text="WASM MEMORY"/>
+              <ComboBox x:Name="WasmMemoryBox" Style="{StaticResource Choice}" IsEditable="False"
+                        AutomationProperties.Name="WASM memory mode" AutomationProperties.LabeledBy="{Binding ElementName=WasmMemoryLabel}"
+                        SelectionChanged="WasmMemoryChanged">
+                <ComboBoxItem Content="wasm64 (Memory64)" Tag="wasm64"/>
+                <ComboBoxItem Content="wasm32 (4 GiB cap)" Tag="wasm32"/>
+              </ComboBox>
+            </StackPanel>
+          </Grid>
+
+          <Grid Grid.Row="5" Margin="0,16,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="20"/><ColumnDefinition Width="200"/></Grid.ColumnDefinitions>
+            <StackPanel>
               <TextBlock x:Name="InstallLabel" Style="{StaticResource Label}" Text="INSTALL THE GAME TO"/>
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -162,7 +185,7 @@
             </StackPanel>
           </Grid>
 
-          <Grid Grid.Row="5" Margin="0,12,0,0">
+          <Grid Grid.Row="6" Margin="0,12,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="20"/><ColumnDefinition Width="160"/><ColumnDefinition Width="20"/><ColumnDefinition Width="160"/></Grid.ColumnDefinitions>
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid VerticalAlignment="Center">
@@ -222,7 +245,7 @@
 
           <!-- NVIDIA DLSS: off unless ticked. Ticking it shows NVIDIA's license; the build downloads NVIDIA's SDK under it
                (make_game.py, scripts/ngx_sdk.py). Nothing of NVIDIA's comes with the builder -->
-          <StackPanel Grid.Row="6" Margin="0,14,0,0">
+          <StackPanel x:Name="UpscalerSection" Grid.Row="7" Margin="0,14,0,0">
             <CheckBox x:Name="DlssTick" Style="{StaticResource Tick}" IsChecked="False" Click="DlssChanged"
                       Content="NVIDIA DLSS (downloads NVIDIA's SDK under NVIDIA's license)"/>
             <TextBlock Style="{StaticResource Note}" FontSize="12" Margin="26,4,0,0" TextWrapping="Wrap"
@@ -308,7 +331,7 @@
               </StackPanel>
             </Button>
             <!-- (Mods + Editor: the mods and the save editor, ToolsPage) -->
-            <Button Style="{StaticResource Quiet}" Height="50" Padding="22,0" Margin="12,0,0,0" AutomationProperties.Name="Mods + Editor" Click="ReadyToolsClick">
+            <Button x:Name="ReadyToolsButton" Style="{StaticResource Quiet}" Height="50" Padding="22,0" Margin="12,0,0,0" AutomationProperties.Name="Mods + Editor" Click="ReadyToolsClick">
               <StackPanel Orientation="Horizontal">
                 <!-- (a wrench) -->
                 <Path Data="M22.7,19 L13.6,9.9 C14.5,7.6 14,4.9 12.1,3 C10.1,1 7.1,0.6 4.7,1.7 L9,6 L6,9 L1.6,4.7 C0.4,7.1 0.9,10.1 2.9,12.1 C4.8,14 7.5,14.5 9.8,13.6 L18.9,22.7 C19.3,23.1 19.9,23.1 20.3,22.7 L22.6,20.4 C23.1,20 23.1,19.3 22.7,19 Z"
@@ -317,8 +340,9 @@
               </StackPanel>
             </Button>
             <Button x:Name="OpenButton" Style="{StaticResource Quiet}" Height="50" Margin="12,0,0,0" Content="Open folder" Click="OpenFolder"/>
+            <Button x:Name="BuildAnotherButton" Style="{StaticResource Quiet}" Height="50" Margin="12,0,0,0" Content="Build another" Visibility="Collapsed" Click="Back"/>
           </StackPanel>
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,22,0,0">
+          <StackPanel x:Name="ShortcutTicksRow" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,22,0,0">
             <CheckBox x:Name="DesktopTick" Style="{StaticResource Tick}" Content="Desktop shortcut" IsChecked="True" Click="ShortcutsChanged"/>
             <CheckBox x:Name="StartTick" Style="{StaticResource Tick}" Content="Start menu entry" IsChecked="True" Margin="18,0,0,0" Click="ShortcutsChanged"/>
           </StackPanel>

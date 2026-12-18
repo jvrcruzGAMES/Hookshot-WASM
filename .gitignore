@@ -13,6 +13,7 @@ romfs/
 *.xci
 gamefile/
 *.nup
+*.ootw
 # scripts/hookshot_bench.py's run folders: game screenshots and the full log
 bench-runs/
 *.nsz

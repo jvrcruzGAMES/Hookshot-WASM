@@ -18,6 +18,8 @@ namespace HookshotBuilder;
 public partial class MainWindow : Window
 {
     const long NeededBytes = 45L << 30;   // (measured 2026-11-09: the game data 24.4 GB, the shader caches ~8 GB, the game 0.4 GB, the build files ~5 GB at their peak; the rest headroom)
+    const long NeededWasmBytes = 10L << 30;
+    static string DefaultWasmOut => System.IO.Path.Combine(BuilderHome.DefaultGame, "hookshot.ootw");
     Language lang = Strings.Default();
     string T(S s) => (int)s < lang.Text.Length ? lang.Text[(int)s] : Strings.All[0].Text[(int)s];
 
@@ -39,6 +41,8 @@ public partial class MainWindow : Window
     string? foldersNote;
     TextBlock? foldersNoteBlock;
     bool updating, checking;
+    bool targetInitializing = true, wasWasmTarget, lastBuildWasWasm;
+    string? savedWindowsOut, savedWasmOut;
     double compiled;
     int filesDone, filesOf;
     int filesChanged = -1, filesCompiled;
@@ -51,6 +55,10 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         OutPath.Text = BuilderHome.DefaultGame;
+        savedWindowsOut = OutPath.Text;
+        TargetBox.SelectedIndex = 0;
+        WasmMemoryBox.SelectedIndex = 0;
+        targetInitializing = false;
         if (BuilderHome.Portable) DesktopTick.IsChecked = StartTick.IsChecked = false;
         LanguageBox.ItemsSource = Strings.All;
         LanguageBox.SelectedItem = lang;
@@ -181,9 +189,49 @@ public partial class MainWindow : Window
         return null;
     }
 
+    bool IsWasmTarget => (TargetBox?.SelectedItem as ComboBoxItem)?.Tag as string == "wasm";
+    string SelectedWasmMemory => (WasmMemoryBox?.SelectedItem as ComboBoxItem)?.Tag as string ?? "wasm64";
+
+    void ApplyTargetUi()
+    {
+        var wasm = IsWasmTarget;
+        InstallLabel.Text = wasm ? "SAVE .OOTW BUNDLE TO" : "INSTALL THE GAME TO";
+        WasmMemoryPanel.Visibility = wasm ? Visibility.Visible : Visibility.Collapsed;
+        PrepareTick.Visibility = wasm ? Visibility.Collapsed : Visibility.Visible;
+        UpscalerSection.Visibility = wasm ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void TargetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (targetInitializing || OutPath == null) return;
+        if (wasWasmTarget) savedWasmOut = OutPath.Text;
+        else savedWindowsOut = OutPath.Text;
+        var wasm = IsWasmTarget;
+        wasWasmTarget = wasm;
+        OutPath.Text = wasm ? (savedWasmOut ?? DefaultWasmOut) : (savedWindowsOut ?? BuilderHome.DefaultGame);
+        ApplyTargetUi();
+        Refresh();
+        SaveSettings();
+    }
+
+    void WasmMemoryChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!targetInitializing) SaveSettings();
+    }
+
     void RefreshMode()
     {
         if (BuildButton == null || updating || runner != null) return;
+        if (IsWasmTarget)
+        {
+            mode = Mode.Build;
+            FilesTitle.Text = "Build WebAssembly bundle (.ootw)";
+            FilesSub.Text = "Compile your game's WASM files on this PC into an LZMA-compressed .ootw archive, ready to upload to your server.";
+            BuildButton.Content = "Build .ootw bundle";
+            BuildButton.IsEnabled = SourceReady && OutPath.Text.Length > 2;
+            AboutText.Visibility = Visibility.Visible;
+            return;
+        }
         var game = OutPath.Text.Length > 2 ? GameVersion(OutPath.Text) : null;
         var builder = Tools.Find()?.Version;
         // (the newest release known: GitHub's, else this builder's own. v2.0.0 took a GitHub that did not answer for "up to date")
@@ -520,7 +568,18 @@ public partial class MainWindow : Window
         s.Romfs = BuilderHome.LoadPath(s.Romfs);
         s.Exefs = BuilderHome.LoadPath(s.Exefs);
         PrepareTick.IsChecked = !s.PrepareLater;
-        if (!string.IsNullOrEmpty(s.Out)) OutPath.Text = s.Out;
+        if (!string.IsNullOrEmpty(s.Out)) savedWindowsOut = s.Out;
+        if (!string.IsNullOrEmpty(BuilderHome.LoadPath(s.WasmOut))) savedWasmOut = BuilderHome.LoadPath(s.WasmOut);
+        targetInitializing = true;
+        var wantMem = s.WasmMemoryMode == "wasm32" ? "wasm32" : "wasm64";
+        foreach (ComboBoxItem item in WasmMemoryBox.Items)
+            if ((string?)item.Tag == wantMem) { WasmMemoryBox.SelectedItem = item; break; }
+        var wantWasm = string.Equals(s.BuildTarget, "wasm", StringComparison.OrdinalIgnoreCase);
+        TargetBox.SelectedIndex = wantWasm ? 1 : 0;
+        wasWasmTarget = wantWasm;
+        OutPath.Text = wantWasm ? (savedWasmOut ?? DefaultWasmOut) : (savedWindowsOut ?? OutPath.Text);
+        ApplyTargetUi();
+        targetInitializing = false;
         DlssTick.IsChecked = s.Dlss;
         dlssLicenseAccepted = s.DlssLicense;
         FsrTick.IsChecked = s.Fsr;
@@ -547,7 +606,9 @@ public partial class MainWindow : Window
     {
         try
         {
-            var s = new BuilderSettings { Out = BuilderHome.SavePath(OutPath.Text),
+            var winOut = IsWasmTarget ? (savedWindowsOut ?? BuilderHome.DefaultGame) : OutPath.Text;
+            var wasmOut = IsWasmTarget ? OutPath.Text : savedWasmOut;
+            var s = new BuilderSettings { Out = BuilderHome.SavePath(winOut),
                                           Nup = BuilderHome.SavePath(romfs == null ? chosenNup : null),
                                           Romfs = BuilderHome.SavePath(romfs), Exefs = BuilderHome.SavePath(exefs),
                                           Dlss = DlssTick.IsChecked == true, DlssLicense = dlssLicenseAccepted,
@@ -555,7 +616,10 @@ public partial class MainWindow : Window
                                           FsrLicense = fsrLicense,
                                           PrepareLater = PrepareTick.IsChecked != true,
                                           MemoryGb = MemoryBox.SelectedItem is int gb ? gb : null,
-                                          Track = chosenTrack ?? BuilderSettings.Load(SettingsPath)?.Track, Version = pinned };
+                                          Track = chosenTrack ?? BuilderSettings.Load(SettingsPath)?.Track, Version = pinned,
+                                          BuildTarget = IsWasmTarget ? "wasm" : "windows",
+                                          WasmMemoryMode = SelectedWasmMemory,
+                                          WasmOut = BuilderHome.SavePath(wasmOut) };
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(SettingsPath)!);
             File.WriteAllText(SettingsPath, System.Text.Json.JsonSerializer.Serialize(s));
         }
@@ -786,25 +850,35 @@ public partial class MainWindow : Window
     bool SourceReady => romfs != null && exefs != null
         || chosenNup != null && checks.TryGetValue(chosenNup, out var c) && c is { Ok: true };
 
-    void PathsChanged(object sender, RoutedEventArgs e) => Refresh();
+    void PathsChanged(object sender, RoutedEventArgs e)
+    {
+        if (!targetInitializing)
+        {
+            if (IsWasmTarget) savedWasmOut = OutPath.Text;
+            else savedWindowsOut = OutPath.Text;
+        }
+        Refresh();
+    }
 
     void Refresh()
     {
         if (BuildButton == null) return;
         BuildButton.IsEnabled = SourceReady && OutPath.Text.Length > 2;
         ShowWork();
+        var needed = IsWasmTarget ? NeededWasmBytes : NeededBytes;
+        var neededText = IsWasmTarget ? "10 GB" : "45 GB";
         try
         {
             var root = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(OutPath.Text))!;
             var free = new DriveInfo(root).AvailableFreeSpace;
-            SpaceBar.Value = Math.Min(1, NeededBytes / (double)Math.Max(1, free));
-            SpaceBar.Foreground = (Brush)FindResource(free >= NeededBytes ? "Go" : "Bad");
-            SpaceText.Text = $"Needs 45 GB · {root.TrimEnd('\\')} has {free >> 30} GB free";
-            SpaceText.Foreground = (Brush)FindResource(free >= NeededBytes ? "InkSoft" : "Bad");
+            SpaceBar.Value = Math.Min(1, needed / (double)Math.Max(1, free));
+            SpaceBar.Foreground = (Brush)FindResource(free >= needed ? "Go" : "Bad");
+            SpaceText.Text = $"Needs {neededText} · {root.TrimEnd('\\')} has {free >> 30} GB free";
+            SpaceText.Foreground = (Brush)FindResource(free >= needed ? "InkSoft" : "Bad");
         }
         catch (Exception)
         {
-            SpaceText.Text = "Needs 45 GB";
+            SpaceText.Text = $"Needs {neededText}";
         }
         RefreshMode();
     }
@@ -878,7 +952,27 @@ public partial class MainWindow : Window
         return d.ShowDialog() == true ? d.FolderName : null;
     }
 
-    void BrowseOut(object sender, RoutedEventArgs e) => OutPath.Text = PickFolder("Choose where the game goes") ?? OutPath.Text;
+    void BrowseOut(object sender, RoutedEventArgs e)
+    {
+        if (IsWasmTarget)
+        {
+            var cur = OutPath.Text.Trim();
+            var dir = !string.IsNullOrEmpty(cur) ? System.IO.Path.GetDirectoryName(cur) : BuilderHome.DefaultGame;
+            var name = !string.IsNullOrEmpty(cur) && cur.EndsWith(".ootw", StringComparison.OrdinalIgnoreCase)
+                ? System.IO.Path.GetFileName(cur) : "hookshot.ootw";
+            var d = new SaveFileDialog
+            {
+                Filter = "Hookshot WASM bundle (*.ootw)|*.ootw",
+                DefaultExt = ".ootw",
+                FileName = name,
+                InitialDirectory = Directory.Exists(dir) ? dir : BuilderHome.DefaultGame,
+                Title = "Choose where to save the .ootw bundle",
+            };
+            if (d.ShowDialog(this) == true) OutPath.Text = d.FileName;
+            return;
+        }
+        OutPath.Text = PickFolder("Choose where the game goes") ?? OutPath.Text;
+    }
 
     void BrowseWork(object sender, RoutedEventArgs e)
     {
@@ -927,7 +1021,7 @@ public partial class MainWindow : Window
         lang = l;
         CancelButton.Content = T(S.Cancel);
         BackButton.Content = T(S.Back);
-        OpenButton.Content = T(S.OpenFolder);
+        if (!lastBuildWasWasm) OpenButton.Content = T(S.OpenFolder);
         PlayText.Text = T(S.Play);
         ShowLog.Content = T(ShowLog.IsChecked == true ? S.HideDetails : S.ShowDetails);
     }
@@ -966,6 +1060,36 @@ public partial class MainWindow : Window
         if (tools == null)
         {
             ShowProblem("The build tools are not in Hookshot's folder.", tools: true);
+            return;
+        }
+        if (IsWasmTarget)
+        {
+            if (!File.Exists(System.IO.Path.Combine(tools.Root, "wasm", "make_wasm_game.py")))
+            {
+                ShowProblem("The WebAssembly build scripts (wasm\\make_wasm_game.py) were not found in Hookshot's folder.", tools: false);
+                return;
+            }
+            var ootwPath = OutPath.Text.Trim();
+            if (!ootwPath.EndsWith(".ootw", StringComparison.OrdinalIgnoreCase))
+            {
+                ootwPath = Directory.Exists(ootwPath)
+                    ? System.IO.Path.Combine(ootwPath, "hookshot.ootw")
+                    : ootwPath.TrimEnd('\\', '/') + ".ootw";
+            }
+            var wasmDist = System.IO.Path.Combine(Storage.Work, "wasm_dist");
+            var wasmArgs = new List<string>();
+            if (romfs != null && exefs != null) wasmArgs.AddRange(new[] { "--romfs", romfs, "--exefs", exefs });
+            else if (chosenNup != null) wasmArgs.AddRange(new[] { "--nup", chosenNup });
+            else return;
+            wasmArgs.AddRange(new[]
+            {
+                "--out", wasmDist,
+                "--work", Storage.Work,
+                "--ootw", ootwPath,
+                "--language", lang.Code,
+                "--memory-mode", SelectedWasmMemory,
+            });
+            RunWasm(tools, wasmArgs);
             return;
         }
         var args = new List<string>();
@@ -1073,6 +1197,54 @@ public partial class MainWindow : Window
         if (update) rows["read"].Small("Your game files are kept: the .nup isn't needed");
     }
 
+    static readonly (string Id, string Build)[] WasmStages =
+    {
+        ("read", "Read your game files"),
+        ("lift", "Translate the game to PC code"),
+        ("compile", "Compile to WebAssembly (Emscripten)"),
+        ("finish", "Package image.bin and metadata"),
+        ("pack", "Compress .ootw bundle (LZMA)"),
+    };
+    static readonly Dictionary<string, (double From, double Size)> WasmWeights = new()
+    {
+        ["read"] = (0.00, 0.06), ["lift"] = (0.06, 0.14), ["compile"] = (0.20, 0.58), ["finish"] = (0.78, 0.04), ["pack"] = (0.82, 0.18),
+    };
+
+    void RunWasm(Tools tools, List<string> args)
+    {
+        if (HardDriveWarning() is { } slow &&
+            MessageBox.Show(this, slow, "Hookshot", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
+            return;
+        int? workers, memoryGb;
+        try
+        {
+            workers = BuildWorkers.Selected(WorkerBox.SelectedItem);
+            memoryGb = BuildMemory.Selected(MemoryBox.SelectedItem);
+        }
+        catch (ArgumentException e)
+        {
+            MessageBox.Show(this, e.Message, "Hookshot");
+            return;
+        }
+        updating = false;
+        prepareNow = false;
+        lastBuildWasWasm = true;
+        StageList.Children.Clear();
+        rows.Clear();
+        Weight = WasmWeights;
+        for (var i = 0; i < WasmStages.Length; i++)
+        {
+            var row = new StepRow(i + 1, WasmStages[i].Build, last: i == WasmStages.Length - 1);
+            rows[WasmStages[i].Id] = row;
+            StageList.Children.Add(row.Root);
+        }
+        SetStep(1);
+        BuildTitle.Text = "Building your .ootw bundle";
+        UpdateBar.Visibility = Visibility.Collapsed;
+        RingBox.Visibility = Visibility.Visible;
+        BeginRunnerProcess(tools, args, workers, null, memoryGb, null, System.IO.Path.Combine("wasm", "make_wasm_game.py"));
+    }
+
     /// dlss: NVIDIA DLSS, its license accepted: NVIDIA's SDK fetched into Storage.NgxSdk first (only what is missing), and built in.
     /// fsr: AMD FSR 4, its license accepted: built with it, AMD's runtime fetched into Storage.FfxSdk and put in the game folder
     void Run(Tools tools, List<string> args, bool keepRows = false, bool dlss = false, bool fsr = false)
@@ -1092,6 +1264,7 @@ public partial class MainWindow : Window
             MessageBox.Show(this, e.Message, "Hookshot");
             return;
         }
+        lastBuildWasWasm = false;
         if (!keepRows)
         {
             updating = false;
@@ -1101,10 +1274,19 @@ public partial class MainWindow : Window
             UpdateBar.Visibility = Visibility.Collapsed;
             RingBox.Visibility = Visibility.Visible;
         }
+        if (Storage.WorkChosen && !args.Contains("--work")) args.AddRange(new[] { "--work", Storage.Work });   // (the build files where the player chose)
+        if (dlss && !args.Contains("--fetch-ngx-sdk")) args.AddRange(new[] { "--fetch-ngx-sdk", "--accept-nvidia-license" });
+        if (fsr && !args.Contains("--fsr")) args.Add("--fsr");
+        if (fsr && !args.Contains("--fetch-fsr-runtime")) args.AddRange(new[] { "--fetch-fsr-runtime", "--accept-amd-license" });
+        BeginRunnerProcess(tools, args, workers, dlss ? Storage.NgxSdk : null, memoryGb, fsr ? Storage.FfxSdk : null, null);
+    }
+
+    void BeginRunnerProcess(Tools tools, List<string> args, int? workers, string? ngxSdk, int? memoryGb, string? ffxSdk, string? scriptRelativePath)
+    {
         log.Clear();
         Log.Clear();
         // (an AMD FSR 4 tick saved before the builder asked for AMD's license builds with FSR 4 but fetches nothing: say so)
-        if (!fsr && FsrTick.IsChecked == true && !fsrLicense)
+        if (!lastBuildWasWasm && ffxSdk == null && FsrTick.IsChecked == true && !fsrLicense)
             AddLog("AMD's license not accepted yet: tick AMD FSR 4 again to have its runtime fetched");
         current = null;
         finished = "";
@@ -1128,11 +1310,7 @@ public partial class MainWindow : Window
         compileClock.Reset();
         clock.Start();
         Tick();
-        if (Storage.WorkChosen && !args.Contains("--work")) args.AddRange(new[] { "--work", Storage.Work });   // (the build files where the player chose)
-        if (dlss && !args.Contains("--fetch-ngx-sdk")) args.AddRange(new[] { "--fetch-ngx-sdk", "--accept-nvidia-license" });
-        if (fsr && !args.Contains("--fsr")) args.Add("--fsr");
-        if (fsr && !args.Contains("--fetch-fsr-runtime")) args.AddRange(new[] { "--fetch-fsr-runtime", "--accept-amd-license" });
-        runner = new Runner(tools, args, workers, dlss ? Storage.NgxSdk : null, memoryGb, fsr ? Storage.FfxSdk : null);
+        runner = new Runner(tools, args, workers, ngxSdk, memoryGb, ffxSdk, scriptRelativePath);
         runner.Line += l => Dispatcher.BeginInvoke(() => Line(l));
         runner.Finished += failure => Dispatcher.BeginInvoke(() => Ended(failure));
         runner.Start();
@@ -1263,7 +1441,12 @@ public partial class MainWindow : Window
             BuildNote.Text = $"Preparing shaders {Clock(shaderClock.Elapsed)} · {(s >= 0 ? TimeLeft(s) : "Estimating…")}{tail}";
             return;
         }
-        BuildNote.Text = (updating ? "Working…" : "About 45 minutes on a fast PC, longer on a slower one") + tail;
+        if (current == "pack")
+        {
+            BuildNote.Text = "Compressing .ootw bundle with LZMA…";
+            return;
+        }
+        BuildNote.Text = (updating ? "Working…" : lastBuildWasWasm ? "Compiling to WebAssembly & LZMA" : "About 45 minutes on a fast PC, longer on a slower one") + tail;
     }
 
     static string Clock(TimeSpan t) => $"{(int)t.TotalMinutes}:{t.Seconds:00}";
@@ -1326,6 +1509,26 @@ public partial class MainWindow : Window
     void ShowReady()
     {
         SetStep(2);
+        if (lastBuildWasWasm)
+        {
+            ReadyTitle.Text = "Your .ootw bundle is ready";
+            var sizeNote = File.Exists(finished) ? Finder.Size(new FileInfo(finished).Length) + " · " : "";
+            ReadyNote.Text = $"Built in {Span(elapsed.Elapsed)} · {sizeNote}{finished} · Upload this bundle in your server's Web UI.";
+            PlayButton.Visibility = Visibility.Collapsed;
+            ReadyToolsButton.Visibility = Visibility.Collapsed;
+            ShortcutTicksRow.Visibility = Visibility.Collapsed;
+            BuildAnotherButton.Visibility = Visibility.Visible;
+            OpenButton.Content = "Show .ootw file";
+            SaveNote.Visibility = Visibility.Collapsed;
+            ShowPage(ReadyPage);
+            _ = ShowStorageUse();
+            return;
+        }
+        PlayButton.Visibility = Visibility.Visible;
+        ReadyToolsButton.Visibility = Visibility.Visible;
+        ShortcutTicksRow.Visibility = Visibility.Visible;
+        BuildAnotherButton.Visibility = Visibility.Collapsed;
+        OpenButton.Content = T(S.OpenFolder);
         ReadyTitle.Text = updating ? "Your game is updated" : "Your game is ready";
         var compiledNote = thisCompile > 0 ? $" (compiled in {Span(TimeSpan.FromSeconds(thisCompile))})" : "";
         ReadyNote.Text = $"{(updating ? "Updated" : "Built")} in {Span(elapsed.Elapsed)}{compiledNote}{Against(builtIn ?? elapsed.Elapsed)} · {finished}";
@@ -1460,8 +1663,13 @@ public partial class MainWindow : Window
         return $" · last time {Span(last)} ({how})";
     }
 
-    void OpenFolder(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{finished}\"") { UseShellExecute = true });
+    void OpenFolder(object sender, RoutedEventArgs e)
+    {
+        if (File.Exists(finished))
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{finished}\"") { UseShellExecute = true });
+        else
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{finished}\"") { UseShellExecute = true });
+    }
 
     void Play(object sender, RoutedEventArgs e)
     {

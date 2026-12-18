@@ -40,9 +40,25 @@ HOST_EXCLUDE = {
 }
 
 
+def find_emscripten_root() -> str:
+    """Locate an EMSDK installation root directory if available."""
+    env_emsdk = os.environ.get("EMSDK", "").strip()
+    if env_emsdk and Path(env_emsdk).is_dir():
+        return env_emsdk
+    candidates: list[Path] = [ROOT / "emsdk"]
+    if os.name == "nt":
+        candidates.extend([Path(r"C:\emsdk"), Path.home() / "emsdk"])
+    else:
+        candidates.extend([Path("/emsdk"), Path.home() / "emsdk"])
+    for cand in candidates:
+        if (cand / "upstream" / "emscripten").is_dir():
+            return str(cand)
+    return env_emsdk
+
+
 def find_emscripten_tool(name: str) -> str:
-    """Locate emcc/em++ under EMSDK or PATH."""
-    emsdk = os.environ.get("EMSDK") or ("/emsdk" if os.name != "nt" else "")
+    """Locate emcc/em++ under EMSDK, standard paths, or PATH."""
+    emsdk = find_emscripten_root()
     exts = (".bat", ".exe", "") if os.name == "nt" else ("",)
     if emsdk:
         for ext in exts:
@@ -51,6 +67,26 @@ def find_emscripten_tool(name: str) -> str:
                 return str(cand)
     found = shutil.which(name)
     return found or name
+
+
+def verify_emscripten_tool(tool_path: str, name: str) -> None:
+    """Ensure an Emscripten compiler driver is actually callable."""
+    resolved = shutil.which(tool_path) or (tool_path if Path(tool_path).is_file() else None)
+    if not resolved:
+        hint = "C:\\emsdk" if os.name == "nt" else "/emsdk"
+        raise RuntimeError(
+            f"Emscripten '{name}' compiler not found (checked EMSDK, {hint}, and PATH). "
+            "Install emsdk (with Emscripten >= 4.0) or set EMSDK to your emsdk folder."
+        )
+
+
+def _emscripten_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("EMSDK"):
+        emsdk = find_emscripten_root()
+        if emsdk:
+            env["EMSDK"] = emsdk
+    return env
 
 
 def wasm_compile_flags(memory_mode: str = "wasm64", is_cpp: bool = False) -> list[str]:
@@ -160,7 +196,7 @@ def _obj_key(src: Path, flags: list[str]) -> str:
     return h.hexdigest()[:16]
 
 
-def _compile_one(compiler: str, src: Path, obj: Path, flags: list[str]) -> tuple[Path, float]:
+def _compile_one(compiler: str, src: Path, obj: Path, flags: list[str], env: dict[str, str] | None = None) -> tuple[Path, float]:
     import time
 
     t0 = time.monotonic()
@@ -170,7 +206,7 @@ def _compile_one(compiler: str, src: Path, obj: Path, flags: list[str]) -> tuple
     if obj.is_file() and key_file.is_file() and key_file.read_text(encoding="utf-8") == key:
         return (src, 0.0)
     cmd = [compiler, *flags, "-c", str(src), "-o", str(obj)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"Compile failed for {src}:\n{res.stdout}\n{res.stderr}")
     key_file.write_text(key, encoding="utf-8")
@@ -199,6 +235,9 @@ def build_wasm(
 
     emcc = find_emscripten_tool("emcc")
     emxx = find_emscripten_tool("em++")
+    verify_emscripten_tool(emcc, "emcc")
+    verify_emscripten_tool(emxx, "em++")
+    em_env = _emscripten_env()
 
     wasm_host = ROOT / "wasm" / "host"
     opus_inc = ROOT / "third_party" / "opus"
@@ -289,7 +328,7 @@ def build_wasm(
     print(f"@@plan {len(tasks)} {len(tasks)}", flush=True)
     done = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futs = [pool.submit(_compile_one, c, s, o, f) for c, s, o, f in tasks]
+        futs = [pool.submit(_compile_one, c, s, o, f, em_env) for c, s, o, f in tasks]
         for fut in concurrent.futures.as_completed(futs):
             src, secs = fut.result()
             done += 1
@@ -298,7 +337,7 @@ def build_wasm(
 
     out_js = out_dir / "hookshot.js"
     rsp = obj_dir / "objs.rsp"
-    rsp.write_text("\n".join(str(o) for o in objs), encoding="utf-8")
+    rsp.write_text("\n".join(o.as_posix() for o in objs), encoding="utf-8")
     link_cmd = [
         emxx,
         f"@{rsp}",
@@ -306,7 +345,7 @@ def build_wasm(
         "-o",
         str(out_js),
     ]
-    res = subprocess.run(link_cmd, capture_output=True, text=True)
+    res = subprocess.run(link_cmd, env=em_env, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"Emscripten link failed:\n{res.stdout}\n{res.stderr}")
     return out_js

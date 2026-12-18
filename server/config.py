@@ -54,6 +54,7 @@ class ServerConfig:
     jobs: int | None = None
     auto_build: bool = False
     auth_token: str = ""
+    max_upload_mb: int = 4096
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "ServerConfig":
@@ -80,4 +81,5 @@ class ServerConfig:
             jobs=_parse_optional_positive_int(env.get("HOOKSHOT_JOBS")),
             auto_build=_parse_bool(env.get("HOOKSHOT_AUTO_BUILD"), False),
             auth_token=(env.get("HOOKSHOT_AUTH_TOKEN") or "").strip(),
+            max_upload_mb=_parse_int(env.get("HOOKSHOT_MAX_UPLOAD_MB"), 4096, 0, 65536),
         )

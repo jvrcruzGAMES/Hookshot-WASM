@@ -38,6 +38,7 @@ ALLOWED_WASM_ARTIFACTS = {
     "image.bin": "application/octet-stream",
     "romfs_index.json": "application/json",
     "build_meta.json": "application/json",
+    "language.txt": "text/plain; charset=utf-8",
 }
 
 
@@ -96,7 +97,7 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
         return await handler(request)
 
-    app = web.Application(middlewares=[coop_coep_middleware, auth_middleware])
+    app = web.Application(middlewares=[coop_coep_middleware, auth_middleware], client_max_size=0)
     app["config"] = cfg
     app["manager"] = manager
 
@@ -148,6 +149,74 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
     async def handle_build_cancel(_request: web.Request) -> web.Response:
         res = await manager.cancel_build()
         return web.json_response(res, status=200 if res.get("cancelled") else 400)
+
+    async def handle_bundle_upload(request: web.Request) -> web.Response:
+        if manager.is_build_running() or manager.is_installing():
+            return web.json_response(
+                {"ok": False, "error": "Another build or bundle installation is already running"},
+                status=409,
+            )
+
+        upload_dir = Path(cfg.work_dir) / ".uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = upload_dir / f"upload_{os.getpid()}_{id(request)}.ootw.part"
+        max_bytes = cfg.max_upload_mb * 1024 * 1024 if cfg.max_upload_mb > 0 else 0
+        raw_name = ""
+        received = 0
+
+        try:
+            ctype = (request.headers.get("Content-Type") or "").lower()
+            if ctype.startswith("multipart/"):
+                reader = await request.multipart()
+                file_field = None
+                while True:
+                    part = await reader.next()
+                    if part is None:
+                        break
+                    if part.name == "file" or (file_field is None and part.filename):
+                        file_field = part
+                        raw_name = part.filename or ""
+                        break
+                if file_field is None:
+                    return web.json_response({"ok": False, "error": "Missing 'file' field in multipart upload"}, status=400)
+                with open(tmp_path, "wb") as out_f:
+                    while True:
+                        chunk = await file_field.read_chunk(1024 * 1024)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if max_bytes and received > max_bytes:
+                            return web.json_response(
+                                {"ok": False, "error": f"Upload exceeds {cfg.max_upload_mb} MB limit"},
+                                status=413,
+                            )
+                        out_f.write(chunk)
+            else:
+                raw_name = request.headers.get("X-Filename") or "bundle.ootw"
+                with open(tmp_path, "wb") as out_f:
+                    async for chunk in request.content.iter_chunked(1024 * 1024):
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if max_bytes and received > max_bytes:
+                            return web.json_response(
+                                {"ok": False, "error": f"Upload exceeds {cfg.max_upload_mb} MB limit"},
+                                status=413,
+                            )
+                        out_f.write(chunk)
+
+            if received == 0:
+                return web.json_response({"ok": False, "error": "Uploaded .ootw archive is empty"}, status=400)
+
+            safe_name = os.path.basename(raw_name.replace("\\", "/")).strip() or "bundle.ootw"
+            res = await manager.install_ootw(tmp_path, filename=safe_name)
+            return web.json_response(res, status=200 if res.get("ok") else 400)
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
     async def handle_wasm_asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info.get("name", "")
@@ -214,6 +283,7 @@ def create_app(config: ServerConfig | None = None) -> web.Application:
     app.router.add_post("/api/dump/check", handle_dump_check)
     app.router.add_post("/api/build/start", handle_build_start)
     app.router.add_post("/api/build/cancel", handle_build_cancel)
+    app.router.add_post("/api/bundle/upload", handle_bundle_upload)
     app.router.add_get("/wasm/{name}", handle_wasm_asset)
     app.router.add_get("/romfs/{relpath:.*}", handle_romfs_file)
     app.router.add_get("/ws", handle_ws)

@@ -81,6 +81,7 @@ sealed class Runner
     readonly string? ngxSdk;
     readonly int? memoryGb;
     readonly string? ffxSdk;
+    readonly string? scriptRelativePath;
     Process? process;
     string? error;
     bool cancelled;
@@ -91,7 +92,7 @@ sealed class Runner
     /// ngxSdk: NVIDIA DLSS (the builder's tick): the folder of NVIDIA's DLSS SDK, as HOOKSHOT_NGX_SDK; null builds without it.
     /// ffxSdk: AMD FSR 4 (the builder's tick): where AMD's FSR runtime is kept between builds, as HOOKSHOT_FFX_SDK
     public Runner(Tools tools, List<string> args, int? workers = null, string? ngxSdk = null, int? memoryGb = null,
-                  string? ffxSdk = null)
+                  string? ffxSdk = null, string? scriptRelativePath = null)
     {
         this.tools = tools;
         this.args = args;
@@ -101,10 +102,11 @@ sealed class Runner
         this.ngxSdk = ngxSdk;
         this.memoryGb = memoryGb;
         this.ffxSdk = ffxSdk;
+        this.scriptRelativePath = scriptRelativePath;
     }
 
     static ProcessStartInfo Info(Tools tools, IEnumerable<string> args, int? workers = null, string? ngxSdk = null,
-                                 int? memoryGb = null, string? ffxSdk = null)
+                                 int? memoryGb = null, string? ffxSdk = null, string? scriptRelativePath = null)
     {
         var si = new ProcessStartInfo(tools.Python)
         {
@@ -138,7 +140,7 @@ sealed class Runner
         foreach (var (k, v) in tools.Env ?? new Dictionary<string, string>()) si.Environment[k] = v;
         foreach (var a in tools.PythonArgs ?? Array.Empty<string>()) si.ArgumentList.Add(a);
         si.ArgumentList.Add("-I");
-        si.ArgumentList.Add(Path.Combine(tools.Root, "nx2", "make_game.py"));
+        si.ArgumentList.Add(Path.Combine(tools.Root, scriptRelativePath ?? Path.Combine("nx2", "make_game.py")));
         foreach (var a in args) si.ArgumentList.Add(a);
         return si;
     }
@@ -149,7 +151,7 @@ sealed class Runner
         {
             try
             {
-                using var p = Process.Start(Info(tools, args, workers, ngxSdk, memoryGb, ffxSdk))!;
+                using var p = Process.Start(Info(tools, args, workers, ngxSdk, memoryGb, ffxSdk, scriptRelativePath))!;
                 process = p;
                 p.ErrorDataReceived += (_, e) => { if (e.Data != null) Line?.Invoke(e.Data); };
                 p.BeginErrorReadLine();

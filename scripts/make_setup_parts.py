@@ -36,8 +36,9 @@ def files_under(root, top):
     for d, ds, fs in os.walk(os.path.join(root, top)):
         ds[:] = sorted(x for x in ds if x not in SKIP_DIRS)
         for f in fs:
-            if os.path.splitext(f)[1].lower() not in SKIP_EXT:
-                out.append(os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/"))
+            rel = os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+            if os.path.splitext(f)[1].lower() not in SKIP_EXT or rel == "tools/wasm/host/web_js_lib.js":
+                out.append(rel)
     return out
 
 
