@@ -209,12 +209,18 @@ extern "C" {
 
 int wgr_start(void* hwnd) {
     (void)hwnd;
-    return wgpu_hookshot::device_init() ? 1 : 0;
+    int ok = 0;
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        ok = wgpu_hookshot::device_init() ? 1 : 0;
+    });
+    return ok;
 }
 
 void wgr_resize(int width, int height) {
     if (width > 0 && height > 0) {
-        wgpu_hookshot::device_resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        wgpu_hookshot::run_on_wgpu_thread([&] {
+            wgpu_hookshot::device_resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        });
     }
 }
 
@@ -230,18 +236,20 @@ void wgr_stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
 }
 
 void wgr_nvn_submit(const uint64_t* handles, int n) {
-    auto& c = wgpu_hookshot::ctx();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    wgpu_hookshot::memory_sync_dirty_pages();
-    for (int i = 0; i < n; i++) {
-        c.pushed_count++;
-        if (handles[i]) {
-            const auto* cmd = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(handles[i]));
-            wgpu_hookshot::replay_stream(cmd);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        wgpu_hookshot::memory_sync_dirty_pages();
+        for (int i = 0; i < n; i++) {
+            c.pushed_count++;
+            if (handles[i]) {
+                const auto* cmd = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(handles[i]));
+                wgpu_hookshot::replay_stream(cmd);
+            }
+            c.replayed_count++;
         }
-        c.replayed_count++;
-    }
-    c.fence_counter++;
+        c.fence_counter++;
+    });
 }
 
 uint64_t wgr_nvn_fence(void) { return wgpu_hookshot::ctx().fence_counter; }
@@ -260,10 +268,12 @@ void wgr_wait_writebacks_reading(const void* p, uint64_t n) {
 void wgr_nvn_finish(void) {}
 
 void wgr_nvn_present(const nvn_tex* t, const int crop[4]) {
-    auto& c = wgpu_hookshot::ctx();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    wgpu_hookshot::WgpuTextureEntry* tex = t ? wgpu_hookshot::texture_get_or_create(t) : nullptr;
-    wgpu_hookshot::device_present_texture(tex, crop);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        wgpu_hookshot::WgpuTextureEntry* tex = t ? wgpu_hookshot::texture_get_or_create(t) : nullptr;
+        wgpu_hookshot::device_present_texture(tex, crop);
+    });
 }
 
 void wgr_nvn_register_texture(int id, const nvn_tex* t, const nvn_view* v) {
@@ -285,14 +295,16 @@ void wgr_nvn_register_texture(int id, const nvn_tex* t, const nvn_view* v) {
 }
 
 void wgr_nvn_register_sampler(int id, const nvn_samp_par* p) {
-    auto& c = wgpu_hookshot::ctx();
     if (id < 0 || !p) return;
-    std::lock_guard<std::mutex> lock(c.mutex);
-    if (static_cast<size_t>(id) >= c.samp_pool.size()) {
-        c.samp_pool.resize(static_cast<size_t>(id) + 1);
-    }
-    c.samp_pool[id].params = *p;
-    c.samp_pool[id].sampler = wgpu_hookshot::sampler_get_or_create(*p);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (static_cast<size_t>(id) >= c.samp_pool.size()) {
+            c.samp_pool.resize(static_cast<size_t>(id) + 1);
+        }
+        c.samp_pool[id].params = *p;
+        c.samp_pool[id].sampler = wgpu_hookshot::sampler_get_or_create(*p);
+    });
 }
 
 void wgr_nvn_set_texture_pool_size(int n) {
@@ -307,15 +319,19 @@ void wgr_nvn_set_texture_pool_size(int n) {
 }
 
 void wgr_nvn_texture_released(const nvn_tex* t) {
-    auto& c = wgpu_hookshot::ctx();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    wgpu_hookshot::texture_release(t);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        wgpu_hookshot::texture_release(t);
+    });
 }
 
 void wgr_nvn_program_released(const nvn_prog* p) {
-    auto& c = wgpu_hookshot::ctx();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    wgpu_hookshot::shader_release_program(p);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        wgpu_hookshot::shader_release_program(p);
+    });
 }
 
 void wgr_nvn_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r,
@@ -325,9 +341,11 @@ void wgr_nvn_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
 
 void wgr_nvn_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r,
                           const uint8_t* src, uint64_t row, uint64_t img) {
-    auto& c = wgpu_hookshot::ctx();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    wgpu_hookshot::texture_write_texels(t, level, layer0, r, src, row, img);
+    wgpu_hookshot::run_on_wgpu_thread([&] {
+        auto& c = wgpu_hookshot::ctx();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        wgpu_hookshot::texture_write_texels(t, level, layer0, r, src, row, img);
+    });
 }
 
 void wgr_nvn_invalidate(uint64_t gpu, uint64_t size) {

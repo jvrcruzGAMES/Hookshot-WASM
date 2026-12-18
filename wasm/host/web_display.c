@@ -51,9 +51,8 @@ int hos_display_init(void) {
 void hos_display_start(void) {}
 
 void hos_display_loop(void) {
-    while (!__atomic_load_n(&display_quit, __ATOMIC_ACQUIRE)) {
-        Sleep(16);
-    }
+    /* Unwind _main() cleanly back to the browser event loop while keeping game_thread and WebGPU proxy calls alive. */
+    emscripten_exit_with_live_runtime();
 }
 
 void hos_window_closed_exit(void) {

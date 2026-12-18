@@ -3,9 +3,17 @@ extern "C" {
 #include "hos.h"
 }
 #include <emscripten.h>
+#include <emscripten/proxying.h>
+#include <emscripten/threading.h>
+#include <pthread.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+extern "C" {
+WGPUDevice emscripten_webgpu_get_device(void);
+WGPUTextureFormat emwgpuGetPreferredFormat(void);
+}
 
 namespace wgpu_hookshot {
 
@@ -183,10 +191,40 @@ void configure_surface(WgpuContext& c) {
 
 } // namespace
 
+void run_on_wgpu_thread(void (*fn)(void*), void* arg) {
+    if (pthread_equal(pthread_self(), emscripten_main_runtime_thread_id())) {
+        fn(arg);
+        return;
+    }
+    emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), fn, arg);
+}
+
 bool device_init() {
     auto& c = ctx();
     std::lock_guard<std::mutex> lock(c.mutex);
     if (c.ready) return true;
+
+    const int has_preinit = EM_ASM_INT({
+        return (typeof Module !== "undefined" && Module.preinitializedWebGPUDevice) ? 1 : 0;
+    });
+    if (!has_preinit) {
+        hos_log("wgpu: preinitializedWebGPUDevice not provided by JS host");
+        return false;
+    }
+
+    c.device = emscripten_webgpu_get_device();
+    if (!c.device) {
+        hos_log("wgpu: emscripten_webgpu_get_device returned null");
+        return false;
+    }
+    c.queue = wgpuDeviceGetQueue(c.device);
+
+    char name_buf[128] = "WebGPU";
+    EM_ASM({
+        var name = (typeof Module !== "undefined" && Module.webgpuAdapterName) ? String(Module.webgpuAdapterName) : "WebGPU";
+        stringToUTF8(name, $0, $1);
+    }, name_buf, sizeof(name_buf));
+    c.adapter_name = name_buf;
 
     WGPUInstanceDescriptor inst_desc{};
     c.instance = wgpuCreateInstance(&inst_desc);
@@ -203,74 +241,9 @@ bool device_init() {
     surf_desc.nextInChain = &canvas_desc.chain;
     c.surface = wgpuInstanceCreateSurface(c.instance, &surf_desc);
 
-    struct ReqState {
-        WGPUAdapter adapter = nullptr;
-        WGPUDevice device = nullptr;
-        bool done = false;
-    } state;
-
-    WGPURequestAdapterOptions opts{};
-    opts.compatibleSurface = c.surface;
-    opts.powerPreference = WGPUPowerPreference_HighPerformance;
-
-    WGPURequestAdapterCallbackInfo aci{};
-    aci.mode = WGPUCallbackMode_AllowSpontaneous;
-    aci.callback = [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView msg, void* ud1, void*) {
-        auto* st = static_cast<ReqState*>(ud1);
-        if (status == WGPURequestAdapterStatus_Success) st->adapter = adapter;
-        else hos_log("wgpu: adapter request failed: %.*s", (int)msg.length, msg.data ? msg.data : "");
-        st->done = true;
-    };
-    aci.userdata1 = &state;
-    wgpuInstanceRequestAdapter(c.instance, &opts, aci);
-    while (!state.done) emscripten_sleep(5);
-
-    if (!state.adapter) {
-        hos_log("wgpu: no WebGPU adapter available in this browser");
-        return false;
-    }
-    c.adapter = state.adapter;
-
-    WGPUAdapterInfo info{};
-    if (wgpuAdapterGetInfo(c.adapter, &info) == WGPUStatus_Success && info.device.data) {
-        c.adapter_name.assign(info.device.data, info.device.length);
-        wgpuAdapterInfoFreeMembers(info);
-    }
-
-    state.done = false;
-    WGPUDeviceDescriptor dev_desc{};
-    dev_desc.label = wgpu_str("hookshot-wgpu");
-    dev_desc.uncapturedErrorCallbackInfo.callback = [](WGPUDevice const*, WGPUErrorType type, WGPUStringView msg, void*, void*) {
-        hos_log("wgpu error (%d): %.*s", (int)type, (int)msg.length, msg.data ? msg.data : "");
-    };
-
-    WGPURequestDeviceCallbackInfo dci{};
-    dci.mode = WGPUCallbackMode_AllowSpontaneous;
-    dci.callback = [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView msg, void* ud1, void*) {
-        auto* st = static_cast<ReqState*>(ud1);
-        if (status == WGPURequestDeviceStatus_Success) st->device = device;
-        else hos_log("wgpu: device request failed: %.*s", (int)msg.length, msg.data ? msg.data : "");
-        st->done = true;
-    };
-    dci.userdata1 = &state;
-    wgpuAdapterRequestDevice(c.adapter, &dev_desc, dci);
-    while (!state.done) emscripten_sleep(5);
-
-    if (!state.device) {
-        hos_log("wgpu: failed to create WebGPU device");
-        return false;
-    }
-    c.device = state.device;
-    c.queue = wgpuDeviceGetQueue(c.device);
-
-    if (c.surface) {
-        WGPUSurfaceCapabilities caps{};
-        if (wgpuSurfaceGetCapabilities(c.surface, c.adapter, &caps) == WGPUStatus_Success && caps.formatCount > 0) {
-            c.surface_format = caps.formats[0];
-            wgpuSurfaceCapabilitiesFreeMembers(caps);
-        }
-        configure_surface(c);
-    }
+    WGPUTextureFormat pref = emwgpuGetPreferredFormat();
+    c.surface_format = (pref != WGPUTextureFormat_Undefined) ? pref : WGPUTextureFormat_BGRA8Unorm;
+    configure_surface(c);
 
     create_fallbacks(c);
     create_present_pipeline(c);

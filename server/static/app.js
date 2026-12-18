@@ -204,6 +204,19 @@
 
     try {
       await ensureAuthSession();
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        throw new Error("No WebGPU adapter available in this browser");
+      }
+      const device = await adapter.requestDevice();
+      device.addEventListener("uncapturederror", (ev) => {
+        appendLogLine(`[wgpu:err] ${ev.error?.message || ev.error || "Uncaptured WebGPU error"}`);
+      });
+      device.lost.then((info) => {
+        appendLogLine(`[wgpu:lost] ${info?.reason || "unknown"}: ${info?.message || ""}`);
+      });
+      const adapterName = (adapter.info && (adapter.info.description || adapter.info.device || adapter.info.vendor)) || "WebGPU";
+
       if (typeof window.createHookshotModule !== "function") {
         await loadScript(authUrl("/wasm/hookshot.js"));
       }
@@ -215,6 +228,22 @@
       wasmModule = await createModule({
         canvas,
         authToken,
+        preinitializedWebGPUDevice: device,
+        webgpuAdapterName: adapterName,
+        preRun: [
+          (mod) => {
+            if (mod.FS && mod.IDBFS) {
+              try { mod.FS.mkdir("/user"); } catch {}
+              mod.FS.mount(mod.IDBFS, {}, "/user");
+              if (typeof mod.addRunDependency === "function" && typeof mod.removeRunDependency === "function") {
+                mod.addRunDependency("idbfs-user");
+                mod.FS.syncfs(true, () => mod.removeRunDependency("idbfs-user"));
+              } else {
+                mod.FS.syncfs(true, () => {});
+              }
+            }
+          },
+        ],
         arguments: [authUrl("/wasm/image.bin"), "--romfs", "/romfs", "--user", "/user"],
         locateFile: (path) => authUrl(`/wasm/${path}`),
         print: (txt) => appendLogLine(`[wasm] ${txt}`),
@@ -222,13 +251,6 @@
         onHookshotAudioReady: (ringPtr) => startAudioWorklet(ringPtr),
         onHookshotSaveSync: () => syncSavesToIDBFS(),
       });
-
-      // Mount persistent IDBFS for /user saves
-      if (wasmModule.FS && wasmModule.IDBFS) {
-        try { wasmModule.FS.mkdir("/user"); } catch {}
-        wasmModule.FS.mount(wasmModule.IDBFS, {}, "/user");
-        await new Promise((resolve) => wasmModule.FS.syncfs(true, () => resolve()));
-      }
 
       if (typeof wasmModule._hookshot_web_input_ptr === "function") {
         inputPtr = Number(wasmModule._hookshot_web_input_ptr());

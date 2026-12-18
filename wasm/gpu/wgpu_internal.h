@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -101,6 +102,13 @@ struct WgpuContext {
 };
 
 WgpuContext& ctx();
+void run_on_wgpu_thread(void (*fn)(void*), void* arg);
+
+template <typename F>
+void run_on_wgpu_thread(F&& fn) {
+    auto* f = &fn;
+    run_on_wgpu_thread([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, f);
+}
 
 // Device & swapchain
 bool device_init();
